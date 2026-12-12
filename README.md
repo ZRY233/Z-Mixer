@@ -4,7 +4,9 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 
 ## 下载和使用
 
-从 [GitHub Releases](https://github.com/ZRY233/Z-Mixer/releases/latest) 下载 `Z-Mixer.exe`，放进可写入的文件夹后双击运行。EXE 自带运行环境和预设音频。首次启动会在 EXE 旁边生成 `audio` 目录和 `config.json`。
+从 [GitHub Releases](https://github.com/ZRY233/Z-Mixer/releases/latest) 下载适合你电脑架构的 Windows EXE，放进可写入的文件夹后双击运行。EXE 自带运行环境和预设音频。首次启动会在 EXE 旁边生成 `audio` 目录和 `config.json`。
+
+每次启动时，Z-Mixer 会在后台检查 GitHub Releases。也可以点击左上角「Z-Mixer」，在「关于」窗口里手动「检查更新」。发现版本更高且架构匹配的 EXE 时，会提示打开对应的下载页面。
 
 1. 安装 [VB-CABLE](https://vb-audio.com/Cable/) 后打开 Z-Mixer。
 2. 在 Z-Mixer 里将「麦克风输入」设为实体麦克风，「混音输出」设为 `CABLE Input`。
@@ -37,7 +39,7 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 
 ## 从源码运行和打包
 
-在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动会创建 `.venv` 并安装依赖。运行以下命令可生成 `dist/Z-Mixer.exe`。
+在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动会创建 `.venv` 并安装依赖。以下命令会在 `dist` 目录生成单文件 EXE，例如 `Z-Mixer-Windows-x64-26.0.exe`。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install PyInstaller

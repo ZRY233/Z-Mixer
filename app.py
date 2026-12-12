@@ -15,28 +15,21 @@ import webbrowser
 
 import sounddevice as sd
 
+from app_info import APP_NAME, APP_VERSION, REPOSITORY, REPOSITORY_URL
 from mixer import Mixer, audio_devices, load_clip, preview_output_device
 from preset_grid import PresetGrid
 from preset_hotkeys import GlobalHotkeys, Hotkey, HotkeyWindow
 from process_picker import ProcessPicker
+from ui_theme import THEME_LABELS, set_title_bar_mode, setup_styles, system_prefers_dark
+from update_checker import check_for_update_async
 from windows_apps import AudioTarget, running_audio_apps
 
 
-BACKGROUND = '#edf3f9'
-PANEL = '#ffffff'
-CONTROL = '#f2f6fb'
-HOVER = '#e5eef9'
-BORDER = '#c7d5e6'
-TEXT = '#17273f'
-MUTED = '#4d6079'
-ACCENT = '#2458c4'
-ACCENT_HOVER = '#1946a4'
-SELECTION = '#d9e7ff'
-LIVE = '#156846'
-WARNING = '#a44024'
-FONT = 'Microsoft YaHei UI'
-APP_NAME = 'Z-Mixer'
+WINDOWS_APP_ID = 'ZRY233.ZMixer'
+AUTHOR_WEBSITE = 'https://zhangruiyang.top'
 RESOURCE_DIRECTORY = Path(__file__).resolve().parent
+APP_ICON = RESOURCE_DIRECTORY / 'assets' / 'Z-Mixer.ico'
+ABOUT_ICON = APP_ICON.with_name('Z-Mixer-about.png')
 APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else RESOURCE_DIRECTORY
 SETTINGS = APP_DIRECTORY / 'config.json'
 LEGACY_SETTINGS = Path(os.getenv('LOCALAPPDATA') or Path.home()) / 'StreamTool' / 'settings.json'
@@ -65,52 +58,6 @@ def read_clip_async(path, sample_rate):
     return result
 
 
-def setup_styles(root):
-    style = ttk.Style(root)
-    style.theme_use('clam')
-    style.configure('.', font=(FONT, 10), background=PANEL, foreground=TEXT,
-                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
-    style.configure('TFrame', background=PANEL)
-    style.configure('Card.TFrame', borderwidth=1, relief='solid')
-    style.configure('MonitorSources.TFrame', background=CONTROL, borderwidth=1, relief='solid')
-    style.configure('Page.TFrame', background=BACKGROUND)
-    style.configure('TLabel', background=PANEL, foreground=TEXT)
-    style.configure('Page.TLabel', background=BACKGROUND, foreground=MUTED)
-    style.configure('Title.TLabel', background=BACKGROUND, foreground=TEXT, font=(FONT, 23, 'bold'))
-    style.configure('Section.TLabel', font=(FONT, 12, 'bold'))
-    style.configure('Muted.TLabel', foreground=MUTED)
-    style.configure('Live.TLabel', background=BACKGROUND, foreground=LIVE)
-    style.configure('Warning.TLabel', background=BACKGROUND, foreground=WARNING)
-    style.configure('TButton', background=CONTROL, padding=(13, 7), focuscolor=ACCENT)
-    style.map('TButton', background=[('active', HOVER)], foreground=[('disabled', MUTED)])
-    style.configure('AudioSource.TButton', padding=(7, 5), anchor='w')
-    style.configure('Accent.TButton', background=ACCENT, foreground=PANEL, font=(FONT, 10, 'bold'),
-                    lightcolor=ACCENT, darkcolor=ACCENT, bordercolor=ACCENT, focuscolor=PANEL)
-    style.map('Accent.TButton', background=[('active', ACCENT_HOVER), ('pressed', ACCENT_HOVER)])
-    style.configure('TCombobox', background=CONTROL, fieldbackground=CONTROL, arrowcolor=TEXT,
-                    padding=6, selectbackground=CONTROL, selectforeground=TEXT)
-    style.map('TCombobox', fieldbackground=[('readonly', CONTROL), ('disabled', PANEL)],
-              foreground=[('disabled', MUTED), ('readonly', TEXT)], arrowcolor=[('disabled', MUTED)])
-    style.configure('TCheckbutton', indicatorbackground=CONTROL, indicatorforeground=ACCENT,
-                    focuscolor=ACCENT, padding=2)
-    style.map('TCheckbutton', background=[('active', PANEL)],
-              indicatorbackground=[('selected', SELECTION), ('active', HOVER)])
-    style.configure('MonitorSources.TCheckbutton', background=CONTROL, indicatorbackground=PANEL)
-    style.map('MonitorSources.TCheckbutton', background=[('active', CONTROL)])
-    style.configure('Horizontal.TScale', background=ACCENT, troughcolor=CONTROL, sliderlength=14)
-    style.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor=CONTROL, borderwidth=0,
-                    lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
-    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, rowheight=30)
-    style.configure('Treeview.Heading', background=CONTROL, font=(FONT, 9, 'bold'), padding=(8, 5))
-    style.map('Treeview', background=[('selected', SELECTION)], foreground=[('selected', TEXT)])
-    style.map('Treeview.Heading', background=[('active', HOVER)])
-    root.option_add('*TCombobox*Listbox.background', CONTROL)
-    root.option_add('*TCombobox*Listbox.foreground', TEXT)
-    root.option_add('*TCombobox*Listbox.selectBackground', SELECTION)
-    root.option_add('*TCombobox*Listbox.selectForeground', TEXT)
-    root.option_add('*TCombobox*Listbox.font', (FONT, 10))
-
-
 class MixerWindow:
     def __init__(self, root, settings_path=SETTINGS, audio_directory=AUDIO_DIRECTORY):
         self.root = root
@@ -124,6 +71,9 @@ class MixerWindow:
         self.system_status = ''
         self.audio_source_hint = None
         self.audio_source_hint_job = None
+        self.about_window = None
+        self.update_check = None
+        self.manual_update_requested = False
         self.presets = []
         self.manual_presets = []
         self.folder_presets = []
@@ -132,10 +82,14 @@ class MixerWindow:
         self.hotkey_window = None
         self.active_preset_hotkeys = {}
         self.next_audio_scan = monotonic() + 1
+        self.next_theme_check = monotonic() + 1
 
         self.settings_error = ''
         self.invalid_settings = None
         saved, create_settings = self._read_settings()
+        theme = saved.get('theme')
+        self.theme_mode = theme if isinstance(theme, str) and theme in THEME_LABELS else 'light'
+        self.dark_theme = self._prefers_dark()
         paths = saved.get('presets', [])
         if isinstance(paths, list):
             saved_paths = (settings_path.parent / path for path in paths if isinstance(path, str) and path)
@@ -170,10 +124,13 @@ class MixerWindow:
         self.destination_names = {device.name.casefold(): device.name for device in self.inputs}
 
         root.title(APP_NAME)
-        root.configure(background=BACKGROUND)
+        root.iconbitmap(str(APP_ICON))
+        root.iconbitmap(default=str(APP_ICON))
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.withdraw()
-        setup_styles(root)
+        setup_styles(root, self.dark_theme)
+        root.bind('<Map>', self._style_window_title_bar, add='+')
+        root.bind_class('Toplevel', '<Map>', self._style_window_title_bar, add='+')
         self._build()
         self._select_initial_devices(saved, default_input)
         for box, choices, key in (
@@ -203,6 +160,7 @@ class MixerWindow:
                                    parent=root)
         elif create_settings:
             self._save_settings()
+        self.update_check = check_for_update_async()
 
     def _read_settings(self):
         source = self.settings_path
@@ -246,7 +204,10 @@ class MixerWindow:
         header = ttk.Frame(page, style='Page.TFrame')
         header.grid(row=0, column=0, sticky='ew', pady=(0, 10))
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, text=APP_NAME, style='Title.TLabel').grid(row=0, column=0, sticky='w')
+        title_button = ttk.Button(header, text=APP_NAME, command=self._show_about, style='Title.TButton',
+                                  cursor='hand2')
+        title_button.grid(row=0, column=0, sticky='w')
+        title_button.bind('<Return>', lambda _event: title_button.invoke())
         self.connection_status = ttk.Label(header, style='Page.TLabel')
         self.connection_status.grid(row=0, column=1, padx=(8, 14))
         self.toggle_button = ttk.Button(header, text='开启混音', command=self._toggle, style='Accent.TButton')
@@ -263,6 +224,86 @@ class MixerWindow:
         self.out_meter = self._meter(meters, '输出电平', 2)
         self.audio_warning = ttk.Label(meters, style='Warning.TLabel')
         self.audio_warning.grid(row=0, column=4, sticky='e')
+        self.theme_button = ttk.Button(meters, text=THEME_LABELS[self.theme_mode], style='Theme.TButton',
+                                       width=9, command=self._cycle_theme)
+        self.theme_button.grid(row=0, column=5, sticky='e', padx=(8, 0))
+
+    def _style_window_title_bar(self, event):
+        window = event.widget
+        if window is self.root or isinstance(window, tk.Toplevel):
+            set_title_bar_mode(window, self.dark_theme)
+
+    def _prefers_dark(self):
+        return self.theme_mode == 'dark' or (self.theme_mode == 'system' and system_prefers_dark())
+
+    def _cycle_theme(self):
+        modes = tuple(THEME_LABELS)
+        self.theme_mode = modes[(modes.index(self.theme_mode) + 1) % len(modes)]
+        self.theme_button.configure(text=THEME_LABELS[self.theme_mode])
+        self._update_theme()
+        self._save_settings()
+
+    def _update_theme(self):
+        dark = self._prefers_dark()
+        if dark == self.dark_theme:
+            return
+        self.dark_theme = dark
+        setup_styles(self.root, dark)
+        set_title_bar_mode(self.root, dark)
+        for child in self.root.winfo_children():
+            if isinstance(child, tk.Toplevel) and child.winfo_ismapped():
+                set_title_bar_mode(child, dark)
+
+    def _show_about(self):
+        if self.about_window is not None and self.about_window.winfo_exists():
+            self.about_window.lift()
+            self.about_window.focus_set()
+            return
+
+        about = tk.Toplevel(self.root)
+        self.about_window = about
+        about.withdraw()
+        about.title(f'关于 {APP_NAME}')
+        about.transient(self.root)
+        about.resizable(False, False)
+        about.bind('<Escape>', lambda _event: about.destroy())
+
+        content = ttk.Frame(about, padding=(20, 16))
+        content.pack(fill='both', expand=True)
+        content.columnconfigure(1, weight=1)
+        identity = ttk.Frame(content)
+        identity.grid(row=0, column=0, columnspan=2, sticky='ew')
+        about.app_icon = tk.PhotoImage(master=about, file=str(ABOUT_ICON))
+        ttk.Label(identity, image=about.app_icon).grid(row=0, column=0, rowspan=3, padx=(0, 14))
+        ttk.Label(identity, text=f'版本 {APP_VERSION}', style='Section.TLabel').grid(row=0, column=1, sticky='w')
+        ttk.Label(identity, text='作者 ZRY233').grid(row=1, column=1, sticky='w', pady=(6, 0))
+        ttk.Label(identity, text='关注软件、系统、游戏和电子制作。', style='Muted.TLabel').grid(
+            row=2, column=1, sticky='w', pady=(2, 0))
+        ttk.Separator(content).grid(row=1, column=0, columnspan=2, sticky='ew', pady=(12, 8))
+
+        links = (
+            ('GitHub 仓库', REPOSITORY, REPOSITORY_URL),
+            ('个人网站', 'zhangruiyang.top', AUTHOR_WEBSITE),
+        )
+        for row, (label, text, url) in enumerate(links, start=2):
+            ttk.Label(content, text=label).grid(row=row, column=0, sticky='w', padx=(0, 12), pady=3)
+            ttk.Button(content, text=text, command=lambda address=url: webbrowser.open(address),
+                       cursor='hand2').grid(row=row, column=1, sticky='ew', pady=3)
+        about.update_status = tk.StringVar(about, value='正在检查更新…' if self.manual_update_requested else '')
+        about.update_button = ttk.Button(content, text='检查更新', command=self._check_update_manually,
+                                         state='disabled' if self.manual_update_requested else 'normal')
+        about.update_button.grid(row=4, column=0, sticky='w', pady=(10, 0))
+        ttk.Button(content, text='关闭', command=about.destroy).grid(
+            row=4, column=1, sticky='e', pady=(10, 0))
+        ttk.Label(content, textvariable=about.update_status, style='Muted.TLabel', wraplength=360).grid(
+            row=5, column=0, columnspan=2, sticky='w', pady=(6, 0))
+
+        about.update_idletasks()
+        left = self.root.winfo_rootx() + (self.root.winfo_width() - about.winfo_reqwidth()) // 2
+        top = self.root.winfo_rooty() + (self.root.winfo_height() - about.winfo_reqheight()) // 2
+        about.geometry(f'+{max(0, left)}+{max(0, top)}')
+        about.deiconify()
+        about.focus_set()
 
     def _build_device_settings(self, parent):
         routing = ttk.Frame(parent, padding=(16, 12), style='Card.TFrame')
@@ -391,9 +432,10 @@ class MixerWindow:
         self._update_audio_source_button()
 
         def reflow(_event):
-            width = controls.winfo_width()
-            if width <= 1:
+            # Keep one row while the hidden window measures its initial size.
+            if not controls.winfo_ismapped():
                 return
+            width = controls.winfo_width()
             wrap = capture.winfo_reqwidth() + monitor.winfo_reqwidth() + 12 > width
             row = capture.grid_info()['row']
             if wrap and row == 0:
@@ -759,6 +801,7 @@ class MixerWindow:
             'system_audio_sources': self.saved_system_sources,
             'monitor': self.use_monitor.get(),
             'filenames_only': self.filenames_only.get(),
+            'theme': self.theme_mode,
             'mute': self.mute.get(), 'loop': self.loop.get(), 'presets': [str(path) for path in self.manual_presets],
             'preset_hotkeys': {
                 (path.relative_to(self.settings_path.parent).as_posix()
@@ -1089,6 +1132,9 @@ class MixerWindow:
 
     def _tick(self):
         now = monotonic()
+        if self.theme_mode == 'system' and now >= self.next_theme_check:
+            self.next_theme_check = now + 1
+            self._update_theme()
         if now >= self.next_audio_scan:
             self.next_audio_scan = now + 1
             files = self._read_audio_directory()
@@ -1105,6 +1151,7 @@ class MixerWindow:
                 self.playback_status.set('音频流已中断。检查设备后可重新开启混音。')
         self._poll_audio_options()
         self._poll_preset_hotkeys()
+        self._poll_update_check()
         self._poll_preview()
         self._poll_playback()
         for meter, level in zip((self.mic_meter, self.out_meter), self.mixer.levels):
@@ -1129,6 +1176,44 @@ class MixerWindow:
             path = self.active_preset_hotkeys.get(hotkey)
             if path is not None:
                 self._activate_preset(path)
+
+    def _check_update_manually(self):
+        self.manual_update_requested = True
+        self.about_window.update_status.set('正在检查更新…')
+        self.about_window.update_button.configure(state='disabled')
+        if self.update_check is None:
+            self.update_check = check_for_update_async()
+
+    def _poll_update_check(self):
+        if self.update_check is None:
+            return
+        try:
+            result = self.update_check.get_nowait()
+        except Empty:
+            return
+        self.update_check = None
+        if self.manual_update_requested:
+            self.manual_update_requested = False
+            about = self.about_window
+            if about is not None and about.winfo_exists():
+                about.update_button.configure(state='normal')
+                if result.update is not None:
+                    status = f'发现新版本 {result.update.version}。'
+                elif result.failed:
+                    status = '暂时无法检查更新，请稍后重试。'
+                else:
+                    status = '当前没有适用的更新。'
+                about.update_status.set(status)
+        if result.update is not None:
+            self.root.after_idle(self._offer_update, result.update)
+
+    def _offer_update(self, update):
+        parent = self.about_window
+        if parent is None or not parent.winfo_exists():
+            parent = self.root
+        if messagebox.askyesno('发现新版本', f'当前版本 {APP_VERSION}\n新版本 {update.version}\n\n打开 GitHub 下载页面吗？',
+                               parent=parent):
+            webbrowser.open(update.release_url)
 
     def close(self):
         self.root.after_cancel(self.tick_id)
@@ -1158,13 +1243,14 @@ def copy_bundled_presets():
 
 
 def main():
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(WINDOWS_APP_ID)
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
     root = tk.Tk()
     root.withdraw()
     try:
         copy_bundled_presets()
     except OSError as error:
-        messagebox.showerror('无法解包预设音频', f'请将 {APP_NAME}.exe 放在可写入的目录。\n\n{error}', parent=root)
+        messagebox.showerror('无法解包预设音频', f'请将程序放在可写入的目录。\n\n{error}', parent=root)
         root.destroy()
         return
     try:

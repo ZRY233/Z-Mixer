@@ -5,16 +5,8 @@ from tkinter import font, ttk
 class PresetGrid(tk.Canvas):
     def __init__(self, parent, *, height, on_selection, on_play):
         style = ttk.Style(parent)
-        background = style.lookup('Treeview', 'background')
-        border = style.lookup('Treeview', 'bordercolor')
-        super().__init__(parent, height=height, width=1, background=background, borderwidth=0,
-                         highlightthickness=1, highlightbackground=border,
-                         highlightcolor=style.lookup('TButton', 'focuscolor'), takefocus=True)
+        super().__init__(parent, height=height, width=1, borderwidth=0, highlightthickness=1, takefocus=True)
         self.text_font = font.Font(root=self, font=style.lookup('Treeview', 'font') or 'TkDefaultFont')
-        self.text_color = style.lookup('Treeview', 'foreground')
-        self.background = background
-        self.selected_color = style.lookup('Treeview', 'background', ('selected',))
-        self.border = border
         self.row_height = self.text_font.metrics('linespace') + 4
         self.minimum_cell_width = self.text_font.measure('0') * 20 + 16
         self.configure(yscrollincrement=self.row_height)
@@ -25,11 +17,23 @@ class PresetGrid(tk.Canvas):
         self.drawn_width = 0
         self.on_selection = on_selection
         self.on_play = on_play
+        self._refresh_colors()
+        self.bind('<<ThemeChanged>>', self._refresh_colors)
         self.bind('<Configure>', self._draw)
         self.bind('<Button-1>', self._click)
         self.bind('<Double-1>', self._double_click)
         self.bind('<MouseWheel>', self._wheel)
         self.bind('<KeyPress>', self._key)
+
+    def _refresh_colors(self, _event=None):
+        style = ttk.Style(self)
+        self.background = style.lookup('Treeview', 'background')
+        self.text_color = style.lookup('Treeview', 'foreground')
+        self.selected_color = style.lookup('Treeview', 'background', ('selected',))
+        self.border = style.lookup('Treeview', 'bordercolor')
+        self.configure(background=self.background, highlightbackground=self.border,
+                       highlightcolor=style.lookup('TButton', 'focuscolor'))
+        self._draw()
 
     def set_names(self, names, selected):
         self.names = tuple(names)

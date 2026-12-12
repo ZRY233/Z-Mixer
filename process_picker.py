@@ -26,6 +26,7 @@ class ProcessPicker(tk.Toplevel):
         body.rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(body, width=1, height=1, highlightthickness=0,
                                 background=ttk.Style(self).lookup('TFrame', 'background'))
+        self.canvas.bind('<<ThemeChanged>>', self._refresh_canvas_background)
         self.canvas.grid(row=0, column=0, sticky='nsew')
         scrollbar = ttk.Scrollbar(body, orient='vertical', command=self.canvas.yview)
         scrollbar.grid(row=0, column=1, sticky='ns')
@@ -73,6 +74,9 @@ class ProcessPicker(tk.Toplevel):
         self.lift()
         self.grab_set()
         all_button.focus_set()
+
+    def _refresh_canvas_background(self, _event):
+        self.canvas.configure(background=ttk.Style(self).lookup('TFrame', 'background'))
 
     def _choose_all(self):
         if self.capture_all.get():
