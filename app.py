@@ -1,0 +1,1152 @@
+import ctypes
+import json
+import math
+import os
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from tempfile import NamedTemporaryFile
+from threading import Thread
+from time import monotonic
+import tkinter as tk
+from tkinter import filedialog, font, messagebox, ttk
+import webbrowser
+
+import sounddevice as sd
+
+from mixer import Mixer, audio_devices, load_clip, preview_output_device
+from preset_grid import PresetGrid
+from preset_hotkeys import GlobalHotkeys, Hotkey, HotkeyWindow
+from process_picker import ProcessPicker
+from windows_apps import AudioTarget, running_audio_apps
+
+
+BACKGROUND = '#edf3f9'
+PANEL = '#ffffff'
+CONTROL = '#f2f6fb'
+HOVER = '#e5eef9'
+BORDER = '#c7d5e6'
+TEXT = '#17273f'
+MUTED = '#4d6079'
+ACCENT = '#2458c4'
+ACCENT_HOVER = '#1946a4'
+SELECTION = '#d9e7ff'
+LIVE = '#156846'
+WARNING = '#a44024'
+FONT = 'Microsoft YaHei UI'
+APP_NAME = 'Z-Mixer'
+SETTINGS = Path(__file__).resolve().with_name('config.json')
+LEGACY_SETTINGS = Path(os.getenv('LOCALAPPDATA') or Path.home()) / 'StreamTool' / 'settings.json'
+AUDIO_DIRECTORY = Path(__file__).resolve().with_name('audio')
+AUDIO_SUFFIXES = ('.wav', '.mp3', '.flac', '.ogg', '.aif', '.aiff')
+CABLE_URL = 'https://vb-audio.com/Cable/'
+INPUT_RATES = {'自动': None, '16 kHz': 16000, '32 kHz': 32000, '44.1 kHz': 44100, '48 kHz': 48000, '96 kHz': 96000}
+INPUT_CHANNELS = {'自动': None, '单声道': 1, '立体声': 2}
+INPUT_FORMATS = {'32 位浮点': 'float32', '16 位整数': 'int16'}
+MONITOR_OPTIONS = (('麦克风', 'monitor_mic', True), ('预设音频', 'monitor_clip', True),
+                   ('系统音频', 'monitor_system_audio', False))
+ALL_SYSTEM_AUDIO = '全部'
+SYSTEM_AUDIO_SPINNER = ('│', '╱', '─', '╲')
+
+
+def read_clip_async(path, sample_rate):
+    result = SimpleQueue()
+
+    def read_audio():
+        try:
+            result.put(load_clip(path, sample_rate))
+        except Exception as error:
+            result.put(error)
+
+    Thread(target=read_audio, daemon=True).start()
+    return result
+
+
+def setup_styles(root):
+    style = ttk.Style(root)
+    style.theme_use('clam')
+    style.configure('.', font=(FONT, 10), background=PANEL, foreground=TEXT,
+                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
+    style.configure('TFrame', background=PANEL)
+    style.configure('Card.TFrame', borderwidth=1, relief='solid')
+    style.configure('MonitorSources.TFrame', background=CONTROL, borderwidth=1, relief='solid')
+    style.configure('Page.TFrame', background=BACKGROUND)
+    style.configure('TLabel', background=PANEL, foreground=TEXT)
+    style.configure('Page.TLabel', background=BACKGROUND, foreground=MUTED)
+    style.configure('Title.TLabel', background=BACKGROUND, foreground=TEXT, font=(FONT, 23, 'bold'))
+    style.configure('Section.TLabel', font=(FONT, 12, 'bold'))
+    style.configure('Muted.TLabel', foreground=MUTED)
+    style.configure('Live.TLabel', background=BACKGROUND, foreground=LIVE)
+    style.configure('Warning.TLabel', background=BACKGROUND, foreground=WARNING)
+    style.configure('TButton', background=CONTROL, padding=(13, 7), focuscolor=ACCENT)
+    style.map('TButton', background=[('active', HOVER)], foreground=[('disabled', MUTED)])
+    style.configure('AudioSource.TButton', padding=(7, 5), anchor='w')
+    style.configure('Accent.TButton', background=ACCENT, foreground=PANEL, font=(FONT, 10, 'bold'),
+                    lightcolor=ACCENT, darkcolor=ACCENT, bordercolor=ACCENT, focuscolor=PANEL)
+    style.map('Accent.TButton', background=[('active', ACCENT_HOVER), ('pressed', ACCENT_HOVER)])
+    style.configure('TCombobox', background=CONTROL, fieldbackground=CONTROL, arrowcolor=TEXT,
+                    padding=6, selectbackground=CONTROL, selectforeground=TEXT)
+    style.map('TCombobox', fieldbackground=[('readonly', CONTROL), ('disabled', PANEL)],
+              foreground=[('disabled', MUTED), ('readonly', TEXT)], arrowcolor=[('disabled', MUTED)])
+    style.configure('TCheckbutton', indicatorbackground=CONTROL, indicatorforeground=ACCENT,
+                    focuscolor=ACCENT, padding=2)
+    style.map('TCheckbutton', background=[('active', PANEL)],
+              indicatorbackground=[('selected', SELECTION), ('active', HOVER)])
+    style.configure('MonitorSources.TCheckbutton', background=CONTROL, indicatorbackground=PANEL)
+    style.map('MonitorSources.TCheckbutton', background=[('active', CONTROL)])
+    style.configure('Horizontal.TScale', background=ACCENT, troughcolor=CONTROL, sliderlength=14)
+    style.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor=CONTROL, borderwidth=0,
+                    lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, rowheight=30)
+    style.configure('Treeview.Heading', background=CONTROL, font=(FONT, 9, 'bold'), padding=(8, 5))
+    style.map('Treeview', background=[('selected', SELECTION)], foreground=[('selected', TEXT)])
+    style.map('Treeview.Heading', background=[('active', HOVER)])
+    root.option_add('*TCombobox*Listbox.background', CONTROL)
+    root.option_add('*TCombobox*Listbox.foreground', TEXT)
+    root.option_add('*TCombobox*Listbox.selectBackground', SELECTION)
+    root.option_add('*TCombobox*Listbox.selectForeground', TEXT)
+    root.option_add('*TCombobox*Listbox.font', (FONT, 10))
+
+
+class MixerWindow:
+    def __init__(self, root, settings_path=SETTINGS, audio_directory=AUDIO_DIRECTORY):
+        self.root = root
+        self.settings_path = settings_path
+        self.audio_directory = audio_directory
+        self.mixer = Mixer()
+        self.pending = None
+        self.preview_pending = None
+        self.playback_name = ''
+        self.audio_targets = {}
+        self.system_status = ''
+        self.audio_source_hint = None
+        self.audio_source_hint_job = None
+        self.presets = []
+        self.manual_presets = []
+        self.folder_presets = []
+        self.folder_presets = self._read_audio_directory()
+        self.global_hotkeys = None
+        self.hotkey_window = None
+        self.active_preset_hotkeys = {}
+        self.next_audio_scan = monotonic() + 1
+
+        self.settings_error = ''
+        self.invalid_settings = None
+        saved, create_settings = self._read_settings()
+        paths = saved.get('presets', [])
+        if isinstance(paths, list):
+            saved_paths = (settings_path.parent / path for path in paths if isinstance(path, str) and path)
+            self.manual_presets = list(dict.fromkeys(path for path in saved_paths if not self._is_folder_audio(path)))
+        self.preset_hotkeys = {}
+        saved_hotkeys = saved.get('preset_hotkeys')
+        if isinstance(saved_hotkeys, dict):
+            for path, label in saved_hotkeys.items():
+                hotkey = Hotkey.parse(label)
+                if path and hotkey is not None:
+                    self.preset_hotkeys[settings_path.parent / path] = hotkey
+        self.mic_volume = tk.DoubleVar(value=self._saved_volume(saved, 'mic_volume', 100))
+        self.clip_volume = tk.DoubleVar(value=self._saved_volume(saved, 'clip_volume', 65))
+        self.system_volume = tk.DoubleVar(value=self._saved_volume(saved, 'system_volume', 75))
+        self.mute = tk.BooleanVar(value=saved.get('mute') is True)
+        self.loop = tk.BooleanVar(value=saved.get('loop') is True)
+        self.filenames_only = tk.BooleanVar(value=saved.get('filenames_only') is True)
+        remembered_sources = saved.get('system_audio_sources')
+        self.saved_system_sources = {'enabled': False, 'mode': 'none', 'programs': []}
+        if isinstance(remembered_sources, dict):
+            self.saved_system_sources.update(remembered_sources)
+        self.use_system_audio = tk.BooleanVar(value=self.saved_system_sources['enabled'] is True)
+        self.capture_all_system_audio = self.saved_system_sources['mode'] == 'all'
+        self._load_configured_audio_targets()
+        self.use_monitor = tk.BooleanVar(value=saved.get('monitor') is True)
+        self.monitor_checks = [(label, key, tk.BooleanVar(value=saved.get(key, default) is True))
+                               for label, key, default in MONITOR_OPTIONS]
+        self.routing_help = tk.StringVar()
+        self.playback_status = tk.StringVar(value='支持 WAV、MP3、FLAC、OGG 和 AIFF')
+        self.inputs, self.outputs, default_input, default_output = audio_devices()
+        self.preview_device = preview_output_device(self.outputs, default_output)
+        self.destination_names = {device.name.casefold(): device.name for device in self.inputs}
+
+        root.title(APP_NAME)
+        root.configure(background=BACKGROUND)
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.withdraw()
+        setup_styles(root)
+        self._build()
+        self._select_initial_devices(saved, default_input)
+        for box, choices, key in (
+            (self.rate_box, INPUT_RATES, 'input_rate'),
+            (self.channels_box, INPUT_CHANNELS, 'input_channels'),
+            (self.depth_box, INPUT_FORMATS, 'input_dtype'),
+        ):
+            index = next((i for i, value in enumerate(choices.values()) if value == saved.get(key)), 0)
+            box.current(index)
+        self._update_input_channels()
+        self._refresh_presets()
+        self._set_preset_layout()
+        self._set_gains()
+        self._set_running(False)
+        self._apply_audio_options()
+        root.update_idletasks()
+        width = max(860, root.winfo_reqwidth())
+        height = max(660, root.winfo_reqheight())
+        left = max(0, (root.winfo_screenwidth() - width) // 2)
+        top = max(0, (root.winfo_screenheight() - height) // 2)
+        root.minsize(720, max(600, height - 60))
+        root.geometry(f'{width}x{height}+{left}+{top}')
+        root.deiconify()
+        self._tick()
+        if self.settings_error:
+            messagebox.showwarning('无法重建配置', f'本次启动使用默认设置。\n\n{self.settings_error}',
+                                   parent=root)
+        elif create_settings:
+            self._save_settings()
+
+    def _read_settings(self):
+        source = self.settings_path
+        missing = False
+        try:
+            raw = source.read_bytes()
+        except FileNotFoundError:
+            if source != SETTINGS:
+                return {}, True
+            missing = True
+            source = LEGACY_SETTINGS
+            try:
+                raw = source.read_bytes()
+            except OSError:
+                return {}, True
+        except OSError as error:
+            self.settings_error = str(error)
+            return {}, True
+
+        try:
+            saved = json.loads(raw.decode('utf-8-sig'))
+            if not isinstance(saved, dict):
+                raise ValueError('配置文件最外层应为 JSON 对象。')
+        except ValueError:
+            if source == self.settings_path:
+                self.invalid_settings = raw
+            return {}, True
+        return saved, missing
+
+    @staticmethod
+    def _saved_volume(saved, key, default):
+        value = saved.get(key)
+        return value if type(value) in (int, float) and 0 <= value <= 100 else default
+
+    def _build(self):
+        page = ttk.Frame(self.root, style='Page.TFrame', padding=(22, 16))
+        page.pack(fill='both', expand=True)
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(3, weight=1)
+
+        header = ttk.Frame(page, style='Page.TFrame')
+        header.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text=APP_NAME, style='Title.TLabel').grid(row=0, column=0, sticky='w')
+        self.connection_status = ttk.Label(header, style='Page.TLabel')
+        self.connection_status.grid(row=0, column=1, padx=(8, 14))
+        self.toggle_button = ttk.Button(header, text='开启混音', command=self._toggle, style='Accent.TButton')
+        self.toggle_button.grid(row=0, column=2, sticky='e')
+
+        self._build_device_settings(page)
+        self._build_mix_settings(page)
+        self._build_library(page)
+
+        meters = ttk.Frame(page, style='Page.TFrame')
+        meters.grid(row=4, column=0, sticky='ew', pady=(10, 0))
+        meters.columnconfigure(4, weight=1)
+        self.mic_meter = self._meter(meters, '麦克风电平', 0)
+        self.out_meter = self._meter(meters, '输出电平', 2)
+        self.audio_warning = ttk.Label(meters, style='Warning.TLabel')
+        self.audio_warning.grid(row=0, column=4, sticky='e')
+
+    def _build_device_settings(self, parent):
+        routing = ttk.Frame(parent, padding=(16, 12), style='Card.TFrame')
+        routing.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        routing.columnconfigure((0, 1), weight=1, uniform='endpoint')
+        ttk.Label(routing, text='麦克风输入', style='Section.TLabel').grid(row=0, column=0, sticky='w')
+        ttk.Label(routing, text='混音输出', style='Section.TLabel').grid(row=0, column=1, sticky='w', padx=(10, 0))
+        self.mic_box = ttk.Combobox(routing, values=[device.name for device in self.inputs], state='readonly', width=20)
+        self.output_box = ttk.Combobox(routing, values=[device.name for device in self.outputs], state='readonly', width=20)
+        self.mic_box.grid(row=1, column=0, sticky='ew', pady=(5, 5), padx=(0, 10))
+        self.output_box.grid(row=1, column=1, sticky='ew', pady=(5, 5), padx=(10, 0))
+        self.mic_box.bind('<<ComboboxSelected>>', self._update_input_channels)
+        self.output_box.bind('<<ComboboxSelected>>', self._update_route)
+        self.route_label = ttk.Label(routing, textvariable=self.routing_help, style='Muted.TLabel', wraplength=620)
+        self.route_label.grid(row=2, column=0, columnspan=2, sticky='w')
+        self.cable_button = ttk.Button(routing, text='获取虚拟声卡', command=lambda: webbrowser.open(CABLE_URL))
+        self.cable_button.grid(row=2, column=1, sticky='e')
+        self._build_input_spec(routing)
+
+    def _build_mix_settings(self, parent):
+        gains = ttk.Frame(parent, padding=(16, 10), style='Card.TFrame')
+        gains.grid(row=2, column=0, sticky='ew', pady=(0, 10))
+        gains.columnconfigure((0, 1, 2), weight=1, uniform='gain')
+        self.mic_amount = self._gain_control(gains, 0, '麦克风音量', self.mic_volume, (0, 10), mic=True)
+        self.clip_amount = self._gain_control(gains, 1, '预设音量', self.clip_volume, 5)
+        self.system_amount = self._gain_control(gains, 2, '系统音量', self.system_volume, (10, 0))
+        self._build_audio_options(gains)
+
+    def _build_library(self, parent):
+        library = ttk.Frame(parent, padding=(16, 11), style='Card.TFrame')
+        library.grid(row=3, column=0, sticky='nsew')
+        library.columnconfigure(0, weight=1)
+        library.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(library)
+        toolbar.grid(row=0, column=0, sticky='ew', pady=(0, 7))
+        toolbar.columnconfigure(0, weight=1)
+        ttk.Label(toolbar, text='音频预设', style='Section.TLabel').grid(row=0, column=0, sticky='w')
+        ttk.Checkbutton(toolbar, text='仅显示文件名', variable=self.filenames_only,
+                        command=self._set_preset_layout).grid(row=0, column=1, padx=(0, 10))
+        ttk.Button(toolbar, text='打开目录', command=self._open_audio_directory,
+                   width=0).grid(row=0, column=2, padx=(0, 6))
+        ttk.Button(toolbar, text='添加音频', command=self._add_presets,
+                   width=0).grid(row=0, column=3, padx=(0, 6))
+        self.remove_button = ttk.Button(toolbar, text='移除', command=self._remove_preset, width=0)
+        self.remove_button.grid(row=0, column=4)
+
+        table = ttk.Frame(library)
+        table.grid(row=1, column=0, sticky='nsew')
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.preset_list = ttk.Treeview(table, columns=('name', 'folder'), show='headings', selectmode='browse', height=4)
+        self.preset_list.heading('name', text='文件名', anchor='w')
+        self.preset_list.heading('folder', text='所在目录', anchor='w')
+        self.preset_list.column('name', width=245, minwidth=130)
+        self.preset_list.column('folder', width=460, minwidth=100)
+        self.preset_list.grid(row=0, column=0, sticky='nsew')
+        self.compact_list = PresetGrid(table, height=max(1, self.preset_list.winfo_reqheight() - 2),
+                                       on_selection=self._update_play_buttons, on_play=self._activate_preset)
+        self.preset_scrollbar = ttk.Scrollbar(table, orient='vertical')
+        self.preset_scrollbar.grid(row=0, column=1, sticky='ns')
+        self.preset_list.bind('<<TreeviewSelect>>', lambda _event: self._update_play_buttons())
+        self.preset_list.bind('<Double-1>', self._play_row)
+        self.preset_list.bind('<Return>', lambda _event: self._activate_preset())
+
+        controls = ttk.Frame(library)
+        controls.grid(row=2, column=0, sticky='ew', pady=(8, 0))
+        playback = ttk.Frame(controls)
+        playback.columnconfigure((0, 1, 2), weight=1, uniform='playback')
+        self.preview_button = ttk.Button(playback, text='试听', command=self._toggle_preview)
+        self.preview_button.grid(row=0, column=0, sticky='ew', padx=(0, 6))
+        self.play_button = ttk.Button(playback, text='播放选中', command=self._play_selected)
+        self.play_button.grid(row=0, column=1, sticky='ew', padx=(0, 6))
+        self.stop_button = ttk.Button(playback, text='停止播放', command=self._stop_playback)
+        self.stop_button.grid(row=0, column=2, sticky='ew', padx=(0, 6))
+        ttk.Checkbutton(playback, text='循环', variable=self.loop, command=self._set_loop).grid(
+            row=0, column=3, padx=4)
+        ttk.Button(controls, text='快捷键', command=self._open_hotkey_window).pack(side='right', padx=(6, 0))
+        playback.pack(side='left')
+        ttk.Label(library, textvariable=self.playback_status, style='Muted.TLabel', wraplength=630).grid(
+            row=3, column=0, sticky='w', pady=(7, 0))
+
+    def _build_input_spec(self, parent):
+        ttk.Separator(parent).grid(row=3, column=0, columnspan=2, sticky='ew', pady=(10, 8))
+        spec = ttk.Frame(parent)
+        spec.grid(row=4, column=0, columnspan=2, sticky='ew')
+        spec.columnconfigure((0, 1, 2), weight=1, uniform='spec')
+        ttk.Label(spec, text='麦克风规格', style='Section.TLabel').grid(row=0, column=0, sticky='w')
+        self.actual_spec = ttk.Label(spec, style='Muted.TLabel')
+        self.actual_spec.grid(row=0, column=1, columnspan=2, sticky='e')
+        boxes = []
+        for column, (label, choices) in enumerate((('采样率', INPUT_RATES), ('声道', INPUT_CHANNELS), ('位深', INPUT_FORMATS))):
+            padx = (0, 8) if column < 2 else 0
+            ttk.Label(spec, text=label, style='Muted.TLabel').grid(row=1, column=column, sticky='w', pady=(4, 1))
+            box = ttk.Combobox(spec, values=tuple(choices), state='readonly', width=12)
+            box.grid(row=2, column=column, sticky='ew', padx=padx)
+            boxes.append(box)
+        self.rate_box, self.channels_box, self.depth_box = boxes
+
+    def _build_audio_options(self, parent):
+        ttk.Separator(parent).grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 5))
+        controls = ttk.Frame(parent)
+        controls.grid(row=2, column=0, columnspan=3, sticky='ew')
+        controls.columnconfigure(0, weight=1)
+
+        monitor = ttk.Frame(controls)
+        monitor.grid(row=0, column=0, sticky='w')
+        ttk.Checkbutton(monitor, text='本机监听', variable=self.use_monitor,
+                        command=self._apply_audio_options).pack(side='left', padx=(0, 10))
+        sources = ttk.Frame(monitor, padding=(6, 2), style='MonitorSources.TFrame')
+        sources.pack(side='left')
+        for label, _key, variable in self.monitor_checks:
+            ttk.Checkbutton(sources, text=label, variable=variable, style='MonitorSources.TCheckbutton',
+                            command=self._apply_audio_options).pack(side='left', padx=(0, 4))
+
+        capture = ttk.Frame(controls)
+        capture.grid(row=0, column=1, padx=(12, 0), sticky='e')
+        ttk.Checkbutton(capture, text='接入系统音频', variable=self.use_system_audio,
+                        command=self._change_system_audio_enabled).pack(side='left')
+        self.audio_source_button = ttk.Button(capture, width=15, style='AudioSource.TButton',
+                                              command=self._open_audio_picker)
+        self.audio_source_button.pack(side='left', padx=(8, 0))
+        self.audio_source_button.bind('<Enter>', self._schedule_audio_source_hint)
+        self.audio_source_button.bind('<Leave>', self._hide_audio_source_hint)
+        self.audio_source_button.bind('<ButtonPress-1>', self._hide_audio_source_hint, add='+')
+        self.audio_source_font = font.Font(root=self.root, font=ttk.Style(self.root).lookup('AudioSource.TButton', 'font'))
+        self._update_audio_source_button()
+
+        def reflow(_event):
+            width = controls.winfo_width()
+            if width <= 1:
+                return
+            wrap = capture.winfo_reqwidth() + monitor.winfo_reqwidth() + 12 > width
+            row = capture.grid_info()['row']
+            if wrap and row == 0:
+                capture.grid_configure(row=1, column=0, columnspan=2, padx=0, pady=(4, 0), sticky='w')
+            elif not wrap and row == 1:
+                capture.grid_configure(row=0, column=1, columnspan=1, padx=(12, 0), pady=0, sticky='e')
+
+        controls.bind('<Configure>', reflow)
+        capture.bind('<Configure>', reflow)
+
+    def _open_audio_picker(self):
+        self._hide_audio_source_hint()
+        try:
+            apps = running_audio_apps()
+        except OSError as error:
+            messagebox.showerror('无法读取正在运行的软件', str(error), parent=self.root)
+            return
+        listed = {app.pid for app in apps}
+        apps.extend(target.app for pid, target in self.audio_targets.items() if pid not in listed and target.alive)
+        matched, unavailable = self._match_configured_audio_sources(apps)
+        selected = self.audio_targets.keys() | matched.keys()
+        ProcessPicker(self.audio_source_button, apps, selected, self.capture_all_system_audio,
+                      self._select_audio_apps, unavailable=unavailable)
+
+    def _load_configured_audio_targets(self):
+        if self.saved_system_sources['mode'] != 'processes' or not self.saved_system_sources['programs']:
+            return
+        try:
+            apps = running_audio_apps()
+        except OSError:
+            return
+        matched, _unavailable = self._match_configured_audio_sources(apps)
+        for pid, app in matched.items():
+            try:
+                self.audio_targets[pid] = AudioTarget(app)
+            except OSError:
+                continue
+
+    def _match_configured_audio_sources(self, apps):
+        programs = self.saved_system_sources['programs']
+        matched = {}
+        unavailable = []
+        if self.saved_system_sources['mode'] != 'processes' or not isinstance(programs, list):
+            return matched, unavailable
+
+        by_identity = {}
+        for program in programs:
+            if not isinstance(program, dict):
+                continue
+            path = program.get('path')
+            exe = program.get('executable')
+            if isinstance(path, str) and path:
+                identity = ('path', os.path.normcase(path))
+            elif isinstance(exe, str) and exe:
+                identity = ('name', exe.casefold())
+            else:
+                continue
+            by_identity.setdefault(identity, []).append(program)
+
+        for (kind, identity), group in by_identity.items():
+            candidates = [app for app in apps if (
+                os.path.normcase(app.executable_path) if kind == 'path' else app.executable.casefold()
+            ) == identity]
+            for program in group:
+                matches = candidates
+                if (len(candidates) > 1 or len(group) > 1) and program.get('title'):
+                    matches = [app for app in candidates if app.title == program['title']]
+                if len(matches) == 1 and matches[0].pid not in matched:
+                    matched[matches[0].pid] = matches[0]
+                else:
+                    unavailable.append(program)
+        return matched, unavailable
+
+    def _update_audio_source_button(self):
+        if self.audio_source_hint is not None:
+            self._hide_audio_source_hint()
+            self._show_audio_source_hint()
+        if self.capture_all_system_audio:
+            label = ALL_SYSTEM_AUDIO
+        elif len(self.audio_targets) == 1:
+            label = next(iter(self.audio_targets.values())).app.executable
+        elif self.audio_targets:
+            label = f'{len(self.audio_targets)} 个进程'
+        elif self.saved_system_sources['mode'] == 'processes' and self.saved_system_sources['programs']:
+            label = '等待进程'
+        else:
+            label = '请选择进程'
+
+        suffix = f' {self.system_status or "▾"}'
+        measure = self.audio_source_font.measure
+        suffix_width = max(measure(f' {symbol}') for symbol in ('▾', '✓', *SYSTEM_AUDIO_SPINNER))
+        text_width = measure('0') * int(self.audio_source_button['width']) - suffix_width
+        if measure(label) > text_width:
+            while label and measure(label + '…') > text_width:
+                label = label[:-1]
+            label += '…'
+        self.audio_source_button.configure(text=label + suffix)
+
+    def _schedule_audio_source_hint(self, _event=None):
+        self._hide_audio_source_hint()
+        self.audio_source_hint_job = self.root.after(350, self._show_audio_source_hint)
+
+    def _show_audio_source_hint(self):
+        self.audio_source_hint_job = None
+        system = self.mixer.system_inputs
+        button = self.audio_source_button
+        if not system or None in system or not button.winfo_ismapped() or self.root.grab_current() is not None:
+            return
+        if not all(source.capture.ready.is_set() for source in system.values()):
+            return
+        lines = []
+        for pid in system:
+            target = self.audio_targets.get(pid)
+            lines.append(f'{target.app.executable} ({pid})' if target is not None else f'PID {pid}')
+
+        top = button.winfo_rooty()
+        below = top + button.winfo_height() + 5
+        screen_height = button.winfo_screenheight()
+        space = max(top, screen_height - below) - 24
+        rows = max(2, space // self.audio_source_font.metrics('linespace'))
+        if len(lines) > rows:
+            lines = lines[:rows - 1] + [f'另有 {len(lines) - rows + 1} 个，点击查看']
+
+        hint = tk.Toplevel(self.root)
+        hint.withdraw()
+        hint.transient(self.root)
+        hint.overrideredirect(True)
+        panel = ttk.Frame(hint, style='Card.TFrame', padding=(9, 6))
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='\n'.join(lines), justify='left',
+                  wraplength=min(600, button.winfo_screenwidth() - 32)).pack(anchor='w')
+        hint.update_idletasks()
+        width, height = hint.winfo_reqwidth(), hint.winfo_reqheight()
+        x = max(4, min(button.winfo_rootx(), button.winfo_screenwidth() - width - 4))
+        y = below if below + height <= screen_height - 4 else max(4, top - height - 5)
+        hint.geometry(f'+{x}+{y}')
+        hint.deiconify()
+        hint.lift()
+        self.audio_source_hint = hint
+
+    def _hide_audio_source_hint(self, _event=None):
+        if self.audio_source_hint_job is not None:
+            self.root.after_cancel(self.audio_source_hint_job)
+            self.audio_source_hint_job = None
+        if self.audio_source_hint is not None:
+            self.audio_source_hint.destroy()
+            self.audio_source_hint = None
+
+    def _select_audio_apps(self, capture_all, apps, unavailable=()):
+        previous = self.audio_targets
+        targets = {}
+        failures = []
+        chosen_apps = () if capture_all else apps
+        for app in chosen_apps:
+            target = previous.get(app.pid)
+            if target is not None and target.alive and target.app.created == app.created:
+                target.app = app
+                targets[app.pid] = target
+                continue
+            try:
+                targets[app.pid] = AudioTarget(app)
+            except OSError as error:
+                failures.append(f'{app.executable} · {error}')
+        self.audio_targets = targets
+        self.capture_all_system_audio = capture_all
+        programs = [{'executable': app.executable, 'path': app.executable_path, 'title': app.title}
+                    for app in chosen_apps]
+        if not capture_all:
+            programs.extend(unavailable)
+        mode = 'all' if capture_all else ('processes' if programs else 'none')
+        self.saved_system_sources['mode'] = mode
+        self.saved_system_sources['programs'] = programs
+        self._sync_system_audio()
+        self._update_audio_source_button()
+        for pid, target in previous.items():
+            if targets.get(pid) is not target:
+                target.close()
+        self._save_settings()
+        if failures:
+            messagebox.showerror('部分进程无法选择', '\n'.join(failures), parent=self.root)
+
+    def _change_system_audio_enabled(self):
+        self.saved_system_sources['enabled'] = self.use_system_audio.get()
+        self._apply_audio_options()
+        self._save_settings()
+
+    def _update_input_channels(self, _event=None):
+        index = self.mic_box.current()
+        choices = tuple(INPUT_CHANNELS) if index >= 0 and self.inputs[index].channels >= 2 else ('自动', '单声道')
+        self.channels_box.configure(values=choices)
+        if self.channels_box.current() < 0:
+            self.channels_box.current(0)
+
+    def _gain_control(self, parent, column, title, variable, padx, mic=False):
+        group = ttk.Frame(parent)
+        group.grid(row=0, column=column, sticky='ew', padx=padx)
+        group.columnconfigure(0, weight=1)
+        ttk.Label(group, text=title).grid(row=0, column=0, sticky='w')
+        if mic:
+            ttk.Checkbutton(group, text='静音', variable=self.mute, command=self._set_gains).grid(
+                row=0, column=1, padx=(0, 10))
+        value = ttk.Label(group, style='Muted.TLabel')
+        value.grid(row=0, column=2, sticky='e')
+        ttk.Scale(group, from_=0, to=100, variable=variable, command=self._set_gains).grid(
+            row=1, column=0, columnspan=3, sticky='ew', pady=(4, 2))
+        return value
+
+    @staticmethod
+    def _meter(parent, title, column):
+        ttk.Label(parent, text=title, style='Page.TLabel').grid(row=0, column=column, padx=(0, 8))
+        widget = ttk.Progressbar(parent, length=99, maximum=60)
+        widget.grid(row=0, column=column + 1, padx=(0, 20))
+        return widget
+
+    def _target_name(self, device):
+        name = device.name.casefold()
+        if 'lzvirtualdevice' in name and '虚拟扬声器' in name:
+            target = name.replace('虚拟扬声器', '虚拟麦克风')
+            return self.destination_names.get(target)
+        if name.startswith('cable') and ' input' in name:
+            target = name.replace(' input', ' output', 1)
+            return self.destination_names.get(target)
+        return None
+
+    def _select_initial_devices(self, saved, default_input):
+        virtual_outputs = [device for device in self.outputs if self._target_name(device)]
+        virtual_inputs = {self._target_name(device) for device in virtual_outputs}
+        mic_choices = [device for device in self.inputs if device.name not in virtual_inputs]
+        microphone = next((device for device in mic_choices if device.index == default_input), None)
+        default_mic = microphone or next(iter(mic_choices), None) or next(iter(self.inputs), None)
+        default_output = next(iter(virtual_outputs), None)
+        for box, devices, key, default in (
+            (self.mic_box, self.inputs, 'microphone', default_mic),
+            (self.output_box, self.outputs, 'output', default_output),
+        ):
+            selected = next((device for device in devices if device.name == saved.get(key)), default)
+            if selected is not None:
+                box.current(devices.index(selected))
+        self._update_route()
+
+    def _update_route(self, _event=None):
+        output_index = self.output_box.current()
+        destination = self._target_name(self.outputs[output_index]) if output_index >= 0 else None
+        if not self.inputs:
+            help_text = '未找到麦克风。接好设备后重新启动本程序。'
+        elif output_index < 0:
+            help_text = '请选择虚拟声卡的播放端。安装声卡后需重新启动本程序。'
+        elif destination:
+            help_text = f'接收软件的麦克风选 {destination}'
+        else:
+            help_text = '若要让其他软件接收混音，请选择虚拟声卡的播放端。'
+        self.routing_help.set(help_text)
+        if destination:
+            self.route_label.configure(wraplength=620)
+            self.route_label.grid_configure(padx=0)
+            self.cable_button.grid_remove()
+        else:
+            self.route_label.configure(wraplength=500)
+            self.route_label.grid_configure(padx=(0, 140))
+            self.cable_button.grid()
+
+    def _set_gains(self, _value=None):
+        self.mixer.mic_gain = 0.0 if self.mute.get() else self.mic_volume.get() / 100
+        self.mixer.clip_gain = self.clip_volume.get() / 100
+        self.mixer.system_gain = self.system_volume.get() / 100
+        self.mic_amount.configure(text='已静音' if self.mute.get() else f'{self.mic_volume.get():.0f}%')
+        self.clip_amount.configure(text=f'{self.clip_volume.get():.0f}%')
+        self.system_amount.configure(text=f'{self.system_volume.get():.0f}%')
+
+    def _apply_audio_options(self, _event=None):
+        sources = tuple(variable.get() for _label, _key, variable in self.monitor_checks)
+        self.mixer.monitor_sources = sources
+        if self.mixer.stream is None:
+            return
+
+        self._sync_system_audio()
+
+        if not self.use_monitor.get() or not any(sources):
+            self.mixer.stop_monitor()
+        elif self.preview_device is None:
+            self._monitor_error('请连接本机耳机或扬声器，然后重新打开工具。')
+        elif self.mixer.stream.device[1] == self.preview_device.index:
+            if not all(sources):
+                self._monitor_error('混音已直接播放到本机设备。要单独选择监听来源，请将混音输出选为虚拟扬声器。')
+        elif self.mixer.monitor_stream is None:
+            try:
+                self.mixer.start_monitor(self.preview_device)
+            except sd.PortAudioError as error:
+                self._monitor_error(str(error))
+
+    def _sync_system_audio(self):
+        if self.mixer.stream is None:
+            return
+        process_ids = ()
+        if self.use_system_audio.get():
+            if self.capture_all_system_audio:
+                process_ids = (None,)
+            else:
+                running = {pid: target.app for pid, target in self.audio_targets.items() if target.alive}
+                process_ids = tuple(pid for pid, app in running.items() if not any(
+                    parent in running and running[parent].created <= app.created for parent in app.ancestors
+                ))
+        self.mixer.set_system_audio(process_ids)
+
+    def _monitor_error(self, description):
+        self.mixer.stop_monitor()
+        self.use_monitor.set(False)
+        messagebox.showerror('无法开启本机监听', description, parent=self.root)
+
+    def _poll_audio_options(self):
+        errors = {pid: source.capture.error for pid, source in self.mixer.system_inputs.items() if source.capture.error}
+        removed = {pid: target for pid, target in self.audio_targets.items() if pid in errors or not target.alive}
+        if removed or errors:
+            for pid in removed:
+                self.audio_targets.pop(pid)
+            if None in errors:
+                self.use_system_audio.set(False)
+            self._sync_system_audio()
+            self._update_audio_source_button()
+            for target in removed.values():
+                target.close()
+            if errors:
+                descriptions = []
+                for pid, error in errors.items():
+                    label = removed[pid].app.executable if pid in removed else ALL_SYSTEM_AUDIO
+                    descriptions.append(f'{label} · {error}')
+                messagebox.showerror('系统音频接入失败', '\n'.join(descriptions), parent=self.root)
+
+        system = self.mixer.system_inputs
+        status = ''
+        if system:
+            if all(source.capture.ready.is_set() for source in system.values()):
+                status = '✓'
+            else:
+                status = SYSTEM_AUDIO_SPINNER[int(monotonic() * 8) % len(SYSTEM_AUDIO_SPINNER)]
+        if status != self.system_status:
+            self.system_status = status
+            self._update_audio_source_button()
+
+        monitor = self.mixer.monitor_stream
+        if monitor is not None:
+            try:
+                active = monitor.active
+            except sd.PortAudioError:
+                active = False
+            if not active:
+                self._monitor_error('监听设备已断开或不可用。')
+
+    def _set_loop(self):
+        if self.mixer.clip is not None and self.playback_name:
+            self.mixer.clip.loop = self.loop.get()
+
+    def _save_settings(self):
+        if self.settings_error:
+            return False
+        data = {
+            'microphone': self.mic_box.get(), 'output': self.output_box.get(),
+            'input_rate': INPUT_RATES[self.rate_box.get()],
+            'input_channels': INPUT_CHANNELS[self.channels_box.get()],
+            'input_dtype': INPUT_FORMATS[self.depth_box.get()],
+            'mic_volume': self.mic_volume.get(), 'clip_volume': self.clip_volume.get(),
+            'system_volume': self.system_volume.get(),
+            'system_audio_sources': self.saved_system_sources,
+            'monitor': self.use_monitor.get(),
+            'filenames_only': self.filenames_only.get(),
+            'mute': self.mute.get(), 'loop': self.loop.get(), 'presets': [str(path) for path in self.manual_presets],
+            'preset_hotkeys': {
+                (path.relative_to(self.settings_path.parent).as_posix()
+                 if path.is_relative_to(self.settings_path.parent) else str(path)): hotkey.label
+                for path, hotkey in self.preset_hotkeys.items()
+            },
+        }
+        data.update({key: variable.get() for _label, key, variable in self.monitor_checks})
+        try:
+            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.settings_path.with_suffix(f'.{os.getpid()}.tmp')
+            temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+            if self.invalid_settings is not None:
+                with NamedTemporaryFile(dir=self.settings_path.parent, prefix=f'{self.settings_path.stem}.invalid-',
+                                        suffix=self.settings_path.suffix, delete=False) as backup:
+                    backup.write(self.invalid_settings)
+                self.invalid_settings = None
+            temporary.replace(self.settings_path)
+        except OSError as error:
+            messagebox.showwarning('设置保存失败', str(error), parent=self.root)
+            return False
+        return True
+
+    def _is_folder_audio(self, path):
+        return path.parent == self.audio_directory and path.suffix.lower() in AUDIO_SUFFIXES
+
+    def _read_audio_directory(self):
+        try:
+            files = [path for path in self.audio_directory.iterdir() if self._is_folder_audio(path) and path.is_file()]
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return self.folder_presets
+        return sorted(files, key=lambda path: path.name.casefold())
+
+    def _open_audio_directory(self):
+        try:
+            self.audio_directory.mkdir(exist_ok=True)
+            os.startfile(self.audio_directory)
+        except OSError as error:
+            messagebox.showerror('无法打开音频目录', str(error), parent=self.root)
+
+    def _selected_preset(self):
+        if self.compact_list.winfo_manager():
+            index = self.compact_list.index
+        else:
+            selection = self.preset_list.selection()
+            index = int(selection[0]) if selection else None
+        return self.presets[index] if index is not None else None
+
+    def _set_preset_layout(self):
+        selected = self._selected_preset()
+        index = self.presets.index(selected) if selected is not None else None
+        if self.filenames_only.get():
+            shown, hidden = self.compact_list, self.preset_list
+            self.compact_list.select(index)
+        else:
+            shown, hidden = self.preset_list, self.compact_list
+            if index is not None:
+                self._select_preset_row(index)
+        hidden.configure(yscrollcommand='')
+        hidden.grid_remove()
+        shown.grid(row=0, column=0, sticky='nsew')
+        shown.configure(yscrollcommand=self.preset_scrollbar.set)
+        self.preset_scrollbar.configure(command=shown.yview)
+        self._update_play_buttons()
+
+    def _select_preset_row(self, index):
+        row = str(index)
+        self.preset_list.selection_set(row)
+        self.preset_list.focus(row)
+        self.preset_list.see(row)
+
+    def _refresh_presets(self, selected=None):
+        previous = self._selected_preset()
+        previous_index = self.presets.index(previous) if previous is not None else 0
+        selected = selected or previous
+        self.presets = self.folder_presets + self.manual_presets
+        self.preset_list.delete(*self.preset_list.get_children())
+        for index, path in enumerate(self.presets):
+            self.preset_list.insert('', 'end', iid=str(index), values=(path.name, str(path.parent)))
+        index = None
+        if self.presets:
+            index = self.presets.index(selected) if selected in self.presets else min(previous_index, len(self.presets) - 1)
+            self._select_preset_row(index)
+        self.compact_list.set_names((path.name for path in self.presets), index)
+        self._update_play_buttons()
+        self._sync_preset_hotkeys()
+
+    def _register_preset_hotkey(self, hotkey):
+        if self.global_hotkeys is None:
+            self.global_hotkeys = GlobalHotkeys(self.root.winfo_id())
+        self.global_hotkeys.register(hotkey)
+
+    def _sync_preset_hotkeys(self):
+        desired = {}
+        for path in self.presets:
+            hotkey = self.preset_hotkeys.get(path)
+            if hotkey is not None:
+                desired.setdefault(hotkey, path)
+        if self.global_hotkeys is not None:
+            for hotkey in self.active_preset_hotkeys.keys() - desired.keys():
+                self.global_hotkeys.unregister(hotkey)
+        self.active_preset_hotkeys = {}
+        for hotkey, path in desired.items():
+            try:
+                self._register_preset_hotkey(hotkey)
+            except OSError:
+                continue
+            self.active_preset_hotkeys[hotkey] = path
+        if self.hotkey_window is not None:
+            self.hotkey_window.refresh(self.presets, self.preset_hotkeys, self.active_preset_hotkeys)
+
+    def _open_hotkey_window(self):
+        if self.hotkey_window is None:
+            self.hotkey_window = HotkeyWindow(self.root, self._set_preset_hotkey, self._close_hotkey_window)
+            self.hotkey_window.refresh(self.presets, self.preset_hotkeys, self.active_preset_hotkeys,
+                                       self._selected_preset())
+            self.hotkey_window.show_centered()
+        self.hotkey_window.lift()
+        if not self.hotkey_window.recording:
+            self.hotkey_window.table.focus_set()
+
+    def _close_hotkey_window(self):
+        self.hotkey_window = None
+
+    def _set_preset_hotkey(self, path, hotkey):
+        if hotkey is None:
+            self.preset_hotkeys.pop(path, None)
+        else:
+            if path not in self.presets:
+                return '此音频当前不在预设列表中。'
+            if any(other != path and assigned == hotkey for other, assigned in self.preset_hotkeys.items()):
+                return '这个快捷键已绑定到另一段预设音频。'
+            try:
+                self._register_preset_hotkey(hotkey)
+            except OSError:
+                return '无法注册这个快捷键，请试试其他组合。'
+            self.preset_hotkeys[path] = hotkey
+        self._sync_preset_hotkeys()
+        if not self._save_settings():
+            return '快捷键已应用到本次运行，配置文件保存失败。'
+
+    def _add_presets(self):
+        files = filedialog.askopenfilenames(parent=self.root, title='添加预设音频', initialdir=self.audio_directory, filetypes=[
+            ('音频文件', ' '.join(f'*{suffix}' for suffix in AUDIO_SUFFIXES)), ('所有文件', '*'),
+        ])
+        if not files:
+            return
+        paths = [Path(file) for file in files]
+        external_paths = (path for path in paths if not self._is_folder_audio(path))
+        self.manual_presets = list(dict.fromkeys([*self.manual_presets, *external_paths]))
+        self.folder_presets = self._read_audio_directory()
+        self._refresh_presets(paths[0])
+        self._save_settings()
+
+    def _remove_preset(self):
+        path = self._selected_preset()
+        if path in self.manual_presets:
+            self.manual_presets.remove(path)
+            self.preset_hotkeys.pop(path, None)
+            self._refresh_presets()
+            self._save_settings()
+
+    def _set_running(self, running):
+        self.connection_status.configure(text='●  正在混音' if running else '○  混音已停止',
+                                         style='Live.TLabel' if running else 'Page.TLabel')
+        self.toggle_button.configure(text='关闭混音' if running else '开启混音',
+                                     style='TButton' if running else 'Accent.TButton')
+        for box in (self.mic_box, self.output_box, self.rate_box, self.channels_box, self.depth_box):
+            box.configure(state='disabled' if running else 'readonly')
+        spec = ''
+        if running:
+            stream = self.mixer.stream
+            channel_label = '单声道' if stream.channels[0] == 1 else '立体声'
+            depth_label = '16 位整数' if stream.dtype[0] == 'int16' else '32 位浮点'
+            spec = f'当前  {stream.samplerate:g} Hz · {channel_label} · {depth_label}'
+        self.actual_spec.configure(text=spec)
+        self._update_play_buttons()
+
+    def _toggle(self):
+        if self.mixer.stream is not None:
+            self._stop_mixer()
+            return
+        mic_index, out_index = self.mic_box.current(), self.output_box.current()
+        if min(mic_index, out_index) < 0:
+            messagebox.showinfo('请选择设备', '选择一个麦克风输入和一个混音输出，再开启混音。', parent=self.root)
+            return
+        microphone, output = self.inputs[mic_index], self.outputs[out_index]
+        if microphone.name == self._target_name(output):
+            messagebox.showinfo('请选择实体麦克风', '虚拟声卡的录音端请在接收软件中选择，以避免回授。', parent=self.root)
+            return
+        try:
+            self.mixer.start(
+                microphone, output,
+                sample_rate=INPUT_RATES[self.rate_box.get()],
+                input_channels=INPUT_CHANNELS[self.channels_box.get()],
+                input_dtype=INPUT_FORMATS[self.depth_box.get()],
+            )
+        except sd.PortAudioError as error:
+            messagebox.showerror('无法开启混音',
+                                 f'请检查音频设备和麦克风权限，或恢复自动采样率、自动声道后重试。\n\n{error}',
+                                 parent=self.root)
+            return
+        self._set_running(True)
+        self._apply_audio_options()
+
+    def _stop_mixer(self):
+        self._stop_playback()
+        try:
+            self.mixer.stop()
+        except sd.PortAudioError as error:
+            self.playback_status.set(f'关闭设备时出错 · {error}')
+        self._set_running(False)
+
+    def _play_row(self, event):
+        row = self.preset_list.identify_row(event.y)
+        if row:
+            self._select_preset_row(int(row))
+            self._activate_preset()
+
+    def _activate_preset(self, path=None):
+        if self.mixer.stream is None:
+            self._preview_selected(path)
+        else:
+            self._play_selected(path)
+
+    def _play_selected(self, path=None):
+        path = path or self._selected_preset()
+        if self.mixer.stream is None or path is None:
+            return
+        self.mixer.clip = None
+        self.playback_name = ''
+        self.playback_status.set(f'正在读取 · {path.name}')
+        sample_rate = int(self.mixer.stream.samplerate)
+        self.pending = (path, read_clip_async(path, sample_rate))
+        self._update_play_buttons()
+
+    def _stop_playback(self):
+        self.pending = None
+        self.mixer.clip = None
+        self.playback_name = ''
+        self.playback_status.set('已停止播放' if self.presets else '支持 WAV、MP3、FLAC、OGG 和 AIFF')
+        self._update_play_buttons()
+
+    def _toggle_preview(self):
+        if self.preview_pending is not None or self.mixer.preview_stream is not None:
+            self.preview_pending = None
+            self.mixer.stop_preview()
+            self._update_play_buttons()
+        else:
+            self._preview_selected()
+
+    def _preview_selected(self, path=None):
+        path = path or self._selected_preset()
+        if path is None:
+            return
+        if self.preview_device is None:
+            messagebox.showinfo('找不到试听设备', '请在 Windows 中连接耳机或扬声器，再重新打开工具。', parent=self.root)
+            return
+        self.mixer.stop_preview()
+        self.preview_pending = (path, read_clip_async(path, self.preview_device.sample_rate))
+        self._update_play_buttons()
+
+    def _update_play_buttons(self):
+        path = self._selected_preset()
+        self.remove_button.configure(state='normal' if path in self.manual_presets else 'disabled')
+        can_play = path is not None and self.mixer.stream is not None and self.pending is None
+        self.play_button.configure(state='normal' if can_play else 'disabled')
+        self.stop_button.configure(state='normal' if self.pending or self.playback_name else 'disabled')
+        previewing = self.preview_pending is not None or self.mixer.preview_stream is not None
+        self.preview_button.configure(text='停止试听' if previewing else '试听',
+                                      state='normal' if previewing or path is not None else 'disabled')
+
+    def _poll_preview(self):
+        if self.preview_pending is not None:
+            path, queue = self.preview_pending
+            try:
+                samples = queue.get_nowait()
+            except Empty:
+                return
+            self.preview_pending = None
+            error = samples if isinstance(samples, Exception) else None
+            if error is None:
+                try:
+                    self.mixer.play_preview(samples, self.preview_device)
+                except sd.PortAudioError as stream_error:
+                    error = stream_error
+            self._update_play_buttons()
+            if error is not None:
+                messagebox.showerror('无法试听', f'{path.name}\n\n{error}', parent=self.root)
+        elif self.mixer.preview_stream is not None:
+            try:
+                active = self.mixer.preview_stream.active
+            except sd.PortAudioError:
+                active = False
+            if not active:
+                self.mixer.stop_preview()
+                self._update_play_buttons()
+
+    def _poll_playback(self):
+        if self.pending is not None:
+            path, result = self.pending
+            try:
+                loaded = result.get_nowait()
+            except Empty:
+                return
+            self.pending = None
+            if isinstance(loaded, Exception):
+                self.playback_status.set(f'无法读取 · {path.name}')
+                self._update_play_buttons()
+                messagebox.showerror('音频读取失败', f'{path.name}\n\n{loaded}', parent=self.root)
+                return
+            self.mixer.play(loaded, self.loop.get())
+            self.playback_name = path.name
+            self._update_play_buttons()
+
+        clip = self.mixer.clip
+        if self.playback_name and clip is not None:
+            if clip.position >= len(clip.samples):
+                self.playback_status.set(f'播放完毕 · {self.playback_name}')
+                self.playback_name = ''
+                self.mixer.clip = None
+                self._update_play_buttons()
+            else:
+                label = '循环播放' if clip.loop else '正在播放'
+                self.playback_status.set(f'{label} · {self.playback_name}  {clip.position / len(clip.samples):.0%}')
+
+    def _tick(self):
+        now = monotonic()
+        if now >= self.next_audio_scan:
+            self.next_audio_scan = now + 1
+            files = self._read_audio_directory()
+            if files != self.folder_presets:
+                self.folder_presets = files
+                self._refresh_presets()
+        if self.mixer.stream is not None:
+            try:
+                active = self.mixer.stream.active
+            except sd.PortAudioError:
+                active = False
+            if not active:
+                self._stop_mixer()
+                self.playback_status.set('音频流已中断。检查设备后可重新开启混音。')
+        self._poll_audio_options()
+        self._poll_preset_hotkeys()
+        self._poll_preview()
+        self._poll_playback()
+        for meter, level in zip((self.mic_meter, self.out_meter), self.mixer.levels):
+            meter.configure(value=max(0, 60 + 20 * math.log10(max(level, 0.001))))
+        warning = ''
+        if self.mixer.stream is not None:
+            if self.mixer.clipping_until > now:
+                warning = '输出削波 · 请调低音量'
+            elif self.mixer.glitch_until > now:
+                warning = '设备缓冲中断'
+        self.audio_warning.configure(text=warning)
+        self.tick_id = self.root.after(60, self._tick)
+
+    def _poll_preset_hotkeys(self):
+        if self.global_hotkeys is None:
+            return
+        pressed = self.global_hotkeys.take_pressed()
+        if pressed and self.hotkey_window is not None and self.hotkey_window.recording:
+            self.hotkey_window.record_hotkey(pressed[0])
+            return
+        for hotkey in pressed:
+            path = self.active_preset_hotkeys.get(hotkey)
+            if path is not None:
+                self._activate_preset(path)
+
+    def close(self):
+        self.root.after_cancel(self.tick_id)
+        if self.global_hotkeys is not None:
+            self.global_hotkeys.close()
+        self._hide_audio_source_hint()
+        self.preview_pending = None
+        self.mixer.stop_preview()
+        self._stop_mixer()
+        for target in self.audio_targets.values():
+            target.close()
+        self._save_settings()
+        self.root.destroy()
+
+
+if __name__ == '__main__':
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    root = tk.Tk()
+    try:
+        MixerWindow(root)
+    except sd.PortAudioError as error:
+        messagebox.showerror('无法初始化音频', str(error), parent=root)
+        root.destroy()
+    else:
+        root.mainloop()

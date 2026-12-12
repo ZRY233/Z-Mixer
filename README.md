@@ -1,0 +1,34 @@
+# Z-Mixer
+
+Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在一起，通过虚拟麦克风送给 OBS、语音聊天或录音软件。
+
+1. 在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动时会在项目目录创建 `.venv` 并安装依赖。
+2. 在本工具中选择实体麦克风作为「麦克风输入」，选择 `LegionZone虚拟扬声器 (LZVirtualDevice)` 作为「混音输出」。
+3. 在接收软件的音频设置里选择 `LegionZone虚拟麦克风 (LZVirtualDevice)`。在 OBS 中可将它选为「音频输入采集」的设备。
+4. 双击预设即可播放。开启混音时，预设会送到虚拟麦克风。关闭混音时，双击会用本机耳机或扬声器试听，也可以点击「试听」按钮。
+
+在「音频预设」里点击「快捷键」，双击要绑定的预设即可录入，也可以选中预设后点击「录入快捷键」。直接按下单键或组合键，或在「手动选择」里选键、按需勾选 Ctrl、Alt、Shift，再点击「应用」。录入时可点击「取消录入」。工具在后台也能按键播放，绑定会保存到 `config.json`。
+
+开启混音前可以在「麦克风规格」里调整采样率、声道和位深。采样率用于本工具的整条混音流，所选声道和位深用于麦克风输入。开启混音后，界面会显示当前使用的规格。
+
+工具启动时从 `config.json` 读取系统音频开关和来源。初始配置为关闭采集、等待选择来源。开启混音、勾选「接入系统音频」并选择来源后，对应应用的播放声音会进入虚拟麦克风，可用「系统音量」单独调整。采集使用 Windows 进程回环，自动排除本工具的试听、混音输出和监听。此功能需要支持进程回环的 Windows 版本。[Microsoft 进程回环说明](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
+
+点击「接入系统音频」旁边的来源按钮，勾选「全部」，或同时勾选多个进程，然后点击「应用」。选中的进程及其子进程会一起进入混音，重叠的进程树只采集一次。各软件继续通过原来的设备播放。软件退出或重启后，请重新选择。
+
+来源按钮会保留原来的来源文字。接入中时末尾显示旋转线条，接入完成时显示勾号。
+
+系统音频开关和选中的程序保存在 `config.json` 的 `system_audio_sources`。其中 `enabled` 是开关，`mode` 可设为 `none`、`all` 或 `processes`，`programs` 记录 `executable`、`path` 和 `title`。工具按可执行文件路径匹配运行中的进程，遇到多个实例时用窗口标题辅助区分。未匹配的程序会跳过采集，配置会保留。在来源列表取消勾选标为「未匹配」的条目并应用，即可删除对应记录。
+
+勾选「本机监听」后，在旁边的三个复选框里选择麦克风、预设音频和已接入的系统音频。勾选后立即生效，几路可以任意组合，选择会保存。监听沿用主界面的各路音量与静音设置。系统声音已经从耳机播放时，可以只监听麦克风和预设，避免重复听到系统声音。
+
+点击「打开目录」可以打开项目的 `audio` 目录。将 WAV、MP3、FLAC、OGG 或 AIFF 文件放入该目录，它们会自动出现在预设列表中。要移除目录中的预设，把文件移出 `audio` 即可。「添加音频」也可以引用其他位置的文件。
+
+项目根目录的 `config.json` 保存音频设备、采样格式、各路音量、监听选项和手动添加的预设路径。关闭工具后可以直接编辑，重新开启时生效。配置不存在时会生成新文件，首次迁移时也会尝试读取 `%LOCALAPPDATA%\StreamTool\settings.json`。JSON 损坏时会重建，并将原始内容保存在项目目录下的 `config.invalid-*.json`。
+
+勾选「仅显示文件名」，预设会按多列排列。拉宽窗口会根据空间增加列数，拉高会显示更多行。取消勾选可以查看文件所在目录。
+
+`audio` 自带 Windows XP 开机和关机 WAV，来源为 [BrycesPix 的 Windows XP 声音存档](https://lelegofrog.github.io/winwavxp.html)。
+
+五段《吉伊卡哇》短音效来自 Myinstants 社区上传的 MP3。[乌萨奇·呀哈](https://www.myinstants.com/en/instant/usagi-yahaaaaaa-49847/)、[乌萨奇·乌拉](https://www.myinstants.com/en/instant/wula-70712/)、[小八·喂](https://www.myinstants.com/en/instant/hachiware-oi-6090/)、[吉伊·不要](https://www.myinstants.com/en/instant/chiikawa-yada-9237/)、[飞鼠·怪叫](https://www.myinstants.com/en/instant/momonga-silly-noise-42242/)。
+
+其他电脑可以使用 [VB-CABLE](https://vb-audio.com/Cable/)。安装后重新打开本工具，在工具里选 `CABLE Input` 作为混音输出，在接收软件里选 `CABLE Output` 作为麦克风。
