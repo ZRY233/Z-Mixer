@@ -4,7 +4,9 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from tempfile import NamedTemporaryFile
+from shutil import copytree
+import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Thread
 from time import monotonic
 import tkinter as tk
@@ -34,9 +36,11 @@ LIVE = '#156846'
 WARNING = '#a44024'
 FONT = 'Microsoft YaHei UI'
 APP_NAME = 'Z-Mixer'
-SETTINGS = Path(__file__).resolve().with_name('config.json')
+RESOURCE_DIRECTORY = Path(__file__).resolve().parent
+APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else RESOURCE_DIRECTORY
+SETTINGS = APP_DIRECTORY / 'config.json'
 LEGACY_SETTINGS = Path(os.getenv('LOCALAPPDATA') or Path.home()) / 'StreamTool' / 'settings.json'
-AUDIO_DIRECTORY = Path(__file__).resolve().with_name('audio')
+AUDIO_DIRECTORY = APP_DIRECTORY / 'audio'
 AUDIO_SUFFIXES = ('.wav', '.mp3', '.flac', '.ogg', '.aif', '.aiff')
 CABLE_URL = 'https://vb-audio.com/Cable/'
 INPUT_RATES = {'自动': None, '16 kHz': 16000, '32 kHz': 32000, '44.1 kHz': 44100, '48 kHz': 48000, '96 kHz': 96000}
@@ -1140,9 +1144,29 @@ class MixerWindow:
         self.root.destroy()
 
 
-if __name__ == '__main__':
+def copy_bundled_presets():
+    bundled_audio = RESOURCE_DIRECTORY / 'audio'
+    if AUDIO_DIRECTORY == bundled_audio or AUDIO_DIRECTORY.exists():
+        return
+    with TemporaryDirectory(dir=AUDIO_DIRECTORY.parent) as staging:
+        staged_audio = Path(staging) / 'audio'
+        copytree(bundled_audio, staged_audio)
+        try:
+            staged_audio.rename(AUDIO_DIRECTORY)
+        except FileExistsError:
+            pass  # Another instance has already installed the presets.
+
+
+def main():
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
     root = tk.Tk()
+    root.withdraw()
+    try:
+        copy_bundled_presets()
+    except OSError as error:
+        messagebox.showerror('无法解包预设音频', f'请将 {APP_NAME}.exe 放在可写入的目录。\n\n{error}', parent=root)
+        root.destroy()
+        return
     try:
         MixerWindow(root)
     except sd.PortAudioError as error:
@@ -1150,3 +1174,7 @@ if __name__ == '__main__':
         root.destroy()
     else:
         root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

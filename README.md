@@ -2,10 +2,13 @@
 
 Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在一起，通过虚拟麦克风送给 OBS、语音聊天或录音软件。
 
-1. 在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动时会在项目目录创建 `.venv` 并安装依赖。
-2. 在本工具中选择实体麦克风作为「麦克风输入」，选择 `LegionZone虚拟扬声器 (LZVirtualDevice)` 作为「混音输出」。
-3. 在接收软件的音频设置里选择 `LegionZone虚拟麦克风 (LZVirtualDevice)`。在 OBS 中可将它选为「音频输入采集」的设备。
-4. 双击预设即可播放。开启混音时，预设会送到虚拟麦克风。关闭混音时，双击会用本机耳机或扬声器试听，也可以点击「试听」按钮。
+## 下载和使用
+
+从 [GitHub Releases](https://github.com/ZRY233/Z-Mixer/releases/latest) 下载 `Z-Mixer.exe`，放进可写入的文件夹后双击运行。EXE 自带运行环境和预设音频。首次启动会在 EXE 旁边生成 `audio` 目录和 `config.json`。
+
+1. 在本工具中选择实体麦克风作为「麦克风输入」，选择 `LegionZone虚拟扬声器 (LZVirtualDevice)` 作为「混音输出」。
+2. 在接收软件的音频设置里选择 `LegionZone虚拟麦克风 (LZVirtualDevice)`。在 OBS 中可将它选为「音频输入采集」的设备。
+3. 双击预设即可播放。开启混音时，预设会送到虚拟麦克风。关闭混音时，双击会用本机耳机或扬声器试听，也可以点击「试听」按钮。
 
 在「音频预设」里点击「快捷键」，双击要绑定的预设即可录入，也可以选中预设后点击「录入快捷键」。直接按下单键或组合键，或在「手动选择」里选键、按需勾选 Ctrl、Alt、Shift，再点击「应用」。录入时可点击「取消录入」。工具在后台也能按键播放，绑定会保存到 `config.json`。
 
@@ -32,3 +35,12 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 五段《吉伊卡哇》短音效来自 Myinstants 社区上传的 MP3。[乌萨奇·呀哈](https://www.myinstants.com/en/instant/usagi-yahaaaaaa-49847/)、[乌萨奇·乌拉](https://www.myinstants.com/en/instant/wula-70712/)、[小八·喂](https://www.myinstants.com/en/instant/hachiware-oi-6090/)、[吉伊·不要](https://www.myinstants.com/en/instant/chiikawa-yada-9237/)、[飞鼠·怪叫](https://www.myinstants.com/en/instant/momonga-silly-noise-42242/)。
 
 其他电脑可以使用 [VB-CABLE](https://vb-audio.com/Cable/)。安装后重新打开本工具，在工具里选 `CABLE Input` 作为混音输出，在接收软件里选 `CABLE Output` 作为麦克风。
+
+## 从源码运行和打包
+
+在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动会创建 `.venv` 并安装依赖。运行以下命令可生成 `dist/Z-Mixer.exe`。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install PyInstaller
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm Z-Mixer.spec
+```
