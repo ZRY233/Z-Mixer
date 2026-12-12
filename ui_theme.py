@@ -22,6 +22,9 @@ class Palette:
     accent_hover: str
     accent_text: str
     selection: str
+    selection_hover: str
+    progress: str
+    selected_progress: str
     live: str
     warning: str
 
@@ -29,12 +32,14 @@ class Palette:
 LIGHT = Palette(
     background='#edf3f9', panel='#ffffff', control='#f2f6fb', hover='#e5eef9', border='#c7d5e6',
     text='#17273f', muted='#4d6079', accent='#2458c4', accent_hover='#1946a4', accent_text='#ffffff',
-    selection='#d9e7ff', live='#156846', warning='#a44024',
+    selection='#d9e7ff', selection_hover='#c3d9f8', progress='#d2e5fa', selected_progress='#b5d3f5',
+    live='#156846', warning='#a44024',
 )
 DARK = Palette(
     background='#141d2a', panel='#1c2838', control='#263649', hover='#30465f', border='#40546d',
     text='#edf4ff', muted='#afc2da', accent='#83aeff', accent_hover='#a1c3ff', accent_text='#102039',
-    selection='#324f76', live='#79dbac', warning='#ffae92',
+    selection='#324f76', selection_hover='#3a5a84', progress='#2b4563', selected_progress='#436991',
+    live='#79dbac', warning='#ffae92',
 )
 
 
@@ -68,6 +73,7 @@ def setup_styles(root, dark):
     style.configure('Section.TLabel', font=(FONT, 12, 'bold'))
     style.configure('Muted.TLabel', foreground=colors.muted)
     style.configure('Live.TLabel', background=colors.background, foreground=colors.live)
+    style.configure('AudioActivity.TLabel', foreground=colors.live)
     style.configure('Warning.TLabel', background=colors.background, foreground=colors.warning)
     style.configure('TButton', background=colors.control, padding=(13, 7), focuscolor=colors.accent)
     style.map('TButton', background=[('active', colors.hover)], foreground=[('disabled', colors.muted)])
@@ -97,6 +103,9 @@ def setup_styles(root, dark):
     style.configure('Treeview.Heading', background=colors.control, font=(FONT, 9, 'bold'), padding=(8, 5))
     style.map('Treeview', background=[('selected', colors.selection)], foreground=[('selected', colors.text)])
     style.map('Treeview.Heading', background=[('active', colors.hover), ('pressed', colors.hover)])
+    style.map('PresetRow', background=[('selected', 'active', colors.selection_hover), ('active', colors.hover)])
+    style.configure('PresetProgress', background=colors.progress)
+    style.map('PresetProgress', background=[('selected', colors.selected_progress)])
     style.map('TScrollbar', background=[('active', colors.hover), ('pressed', colors.border)])
     _style_combobox_lists(root, colors)
 

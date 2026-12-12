@@ -1,5 +1,5 @@
 APP_NAME = 'Z-Mixer'
-APP_VERSION = '26.0'
+APP_VERSION = '26.1'
 REPOSITORY = 'ZRY233/Z-Mixer'
 REPOSITORY_URL = f'https://github.com/{REPOSITORY}'
 WINDOWS_ARCHITECTURES = {'win32': 'x86', 'win-amd64': 'x64', 'win-arm64': 'arm64'}

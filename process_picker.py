@@ -2,6 +2,8 @@ from pathlib import PureWindowsPath
 import tkinter as tk
 from tkinter import font, ttk
 
+from process_activity import VisibleProcessActivity
+
 
 class ProcessPicker(tk.Toplevel):
     def __init__(self, anchor, apps, selected_pids, capture_all, on_apply, *, unavailable=()):
@@ -36,18 +38,12 @@ class ProcessPicker(tk.Toplevel):
         rows.bind('<Configure>', lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox(content)))
         self.canvas.bind('<Configure>', lambda event: self.canvas.itemconfigure(content, width=event.width))
         self.bind('<MouseWheel>', self._scroll)
-        for app, selected in self.choices:
-            row = ttk.Checkbutton(rows, text=app.label, variable=selected, command=self._choose_process)
-            row.pack(fill='x', pady=(0, 1))
-            row.bind('<FocusIn>', self._see_focused_row)
+        markers = {app.pid: self._add_process_row(rows, app.label, selected) for app, selected in self.choices}
         for program, selected in self.unavailable:
             name = program.get('executable') or PureWindowsPath(program['path']).name
             title = program.get('title')
             description = f' · {title[:72]}' if isinstance(title, str) and title else ''
-            row = ttk.Checkbutton(rows, text=f'{name} · 未匹配{description}', variable=selected,
-                                  command=self._choose_process)
-            row.pack(fill='x', pady=(0, 1))
-            row.bind('<FocusIn>', self._see_focused_row)
+            self._add_process_row(rows, f'{name} · 未匹配{description}', selected)
 
         footer = ttk.Frame(panel)
         footer.pack(fill='x', pady=(7, 0))
@@ -74,6 +70,19 @@ class ProcessPicker(tk.Toplevel):
         self.lift()
         self.grab_set()
         all_button.focus_set()
+        if markers:
+            VisibleProcessActivity(self, markers)
+
+    def _add_process_row(self, rows, text, selected):
+        row = ttk.Frame(rows)
+        row.pack(fill='x', pady=(0, 1))
+        row.columnconfigure(0, weight=1)
+        choice = ttk.Checkbutton(row, text=text, variable=selected, command=self._choose_process)
+        choice.grid(row=0, column=0, sticky='ew')
+        choice.bind('<FocusIn>', lambda _event: self._see_focused_row(row))
+        marker = ttk.Label(row, width=2, anchor='center', style='AudioActivity.TLabel')
+        marker.grid(row=0, column=1, sticky='e')
+        return marker
 
     def _refresh_canvas_background(self, _event):
         self.canvas.configure(background=ttk.Style(self).lookup('TFrame', 'background'))
@@ -104,8 +113,7 @@ class ProcessPicker(tk.Toplevel):
             self.canvas.yview_scroll(rows if event.delta < 0 else -rows, 'units')
         return 'break'
 
-    def _see_focused_row(self, event):
-        row = event.widget
+    def _see_focused_row(self, row):
         top = row.winfo_y()
         bottom = top + row.winfo_height()
         visible_top = self.canvas.canvasy(0)

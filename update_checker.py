@@ -54,7 +54,7 @@ def _published_releases():
             return
 
 
-def check_for_update():
+def check_for_update(channel='stable'):
     architecture = WINDOWS_ARCHITECTURES.get(get_platform())
     best_version = _version_key(APP_VERSION)
     if architecture is None or best_version is None:
@@ -78,20 +78,26 @@ def check_for_update():
                     continue
                 version = name[len(prefix):-len('.exe')]
                 key = _version_key(version)
-                if key is not None and key > best_version:
-                    best_version = key
-                    available_update = AvailableUpdate(
-                        version.replace('-', ' '), f'{REPOSITORY_URL}/releases/tag/{quote(tag, safe="")}')
+                if key is None or key <= best_version:
+                    continue
+                stage = key[1]
+                stable = stage == VERSION_STAGES[''] and not release.get('prerelease')
+                beta = stage == VERSION_STAGES['beta'] and channel == 'beta'
+                if not (stable or beta):
+                    continue
+                best_version = key
+                available_update = AvailableUpdate(
+                    version.replace('-', ' '), f'{REPOSITORY_URL}/releases/tag/{quote(tag, safe="")}')
     except (OSError, HTTPException, ValueError):
         return UpdateCheckResult(available_update, failed=True)
     return UpdateCheckResult(available_update)
 
 
-def check_for_update_async():
+def check_for_update_async(channel='stable'):
     result = SimpleQueue()
 
     def check():
-        result.put(check_for_update())
+        result.put(check_for_update(channel))
 
     Thread(target=check, name='update-check', daemon=True).start()
     return result

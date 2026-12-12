@@ -167,6 +167,11 @@ def _ancestors(pid, processes):
     return tuple(parents)
 
 
+def processes_with_ancestors(pids):
+    processes = _process_snapshot()
+    return pids | {parent for pid in pids for parent in _ancestors(pid, processes)}
+
+
 def running_audio_apps():
     processes = _process_snapshot()
     names = {pid: name.casefold() for pid, (name, _) in processes.items()}

@@ -63,6 +63,25 @@ class Playback:
     loop: bool
     position: int = 0
 
+    @property
+    def finished(self):
+        return self.position >= len(self.samples)
+
+    def take(self, frames):
+        length = len(self.samples)
+        position = self.position
+        end = position + frames
+        loop = self.loop
+        if loop and end > length:
+            chunk = self.samples[(np.arange(frames) + position) % length]
+            self.position = end % length
+        else:
+            chunk = self.samples[position:end]
+            self.position = position + len(chunk)
+            if loop:
+                self.position %= length
+        return chunk
+
 
 class AudioBuffer:
     """A short bounded buffer between independently clocked audio streams."""
@@ -122,7 +141,9 @@ class Mixer:
         self.monitor_stream = None
         self.system_inputs: dict[int | None, SystemInput] = {}
         self.monitor_sources = (True, True, False)  # Microphone, preset, system audio.
-        self.clip = None
+        # The UI replaces these maps; audio callbacks read a stable snapshot.
+        self.clips = {}
+        self.preview_clips = {}
         self.mic_gain = 1.0
         self.clip_gain = 0.65
         self.system_gain = 0.75
@@ -162,7 +183,7 @@ class Mixer:
         raise last_error
 
     def stop(self):
-        self.clip = None
+        self.clips = {}
         self.set_system_audio(())
         self.stop_monitor()
         stream, self.stream = self.stream, None
@@ -216,39 +237,58 @@ class Mixer:
         if stream is not None:
             stream.close()
 
-    def play(self, samples: np.ndarray, loop: bool):
+    def play(self, path, samples: np.ndarray, loop: bool):
         if self.stream.channels[1] == 1 and samples.shape[1] == 2:
             samples = samples.mean(axis=1, keepdims=True)
-        self.clip = Playback(samples, loop)
+        clips = self.clips.copy()
+        clips.pop(path, None)
+        clips[path] = Playback(samples, loop)
+        self.clips = clips
 
-    def play_preview(self, samples: np.ndarray, output: Device):
+    def play_preview(self, path, samples: np.ndarray, output: Device):
         if output.channels == 1 and samples.shape[1] == 2:
             samples = samples.mean(axis=1, keepdims=True)
-        position = 0
+        previous = self.preview_clips
+        clips = previous.copy()
+        clips.pop(path, None)
+        clips[path] = Playback(samples, False)
+        self.preview_clips = clips
+        if self.preview_stream is not None:
+            return
 
         def render(outdata, frames, _time, _status):
-            nonlocal position
-            chunk = samples[position:position + frames]
-            np.multiply(chunk, self.clip_gain, out=outdata[:len(chunk)])
-            outdata[len(chunk):].fill(0)
-            position += len(chunk)
-            if position == len(samples):
-                raise sd.CallbackStop()
+            outdata.fill(0)
+            self._mix_presets(self.preview_clips, outdata, frames)
+            np.clip(outdata, -1.0, 1.0, out=outdata)
 
-        stream = sd.OutputStream(device=output.index, channels=output.channels,
-                                 samplerate=output.sample_rate, dtype='float32',
-                                 extra_settings=sd.WasapiSettings(auto_convert=True), callback=render)
+        stream = None
         try:
+            stream = sd.OutputStream(device=output.index, channels=output.channels,
+                                     samplerate=output.sample_rate, dtype='float32',
+                                     extra_settings=sd.WasapiSettings(auto_convert=True), callback=render)
             stream.start()
         except sd.PortAudioError:
-            stream.close()
+            self.preview_clips = previous
+            if stream is not None:
+                stream.close()
             raise
         self.preview_stream = stream
 
     def stop_preview(self):
+        self.preview_clips = {}
         stream, self.preview_stream = self.preview_stream, None
         if stream is not None:
             stream.close()
+
+    def _mix_presets(self, clips, outdata, frames, monitor_audio=None):
+        gain = self.clip_gain
+        for clip in clips.values():
+            if clip.finished:
+                continue
+            preset = clip.take(frames) * gain
+            outdata[:len(preset)] += preset
+            if monitor_audio is not None:
+                monitor_audio[:len(preset)] += preset
 
     def _mix(self, indata, outdata, frames, _time, status):
         monitor = self._monitor_buffer
@@ -264,26 +304,7 @@ class Mixer:
         if monitor_audio is not None and monitor_mic:
             monitor_audio[:] = outdata
 
-        samples = None
-        clip = self.clip
-        if clip is not None:
-            position = clip.position
-            length = len(clip.samples)
-            end = position + frames
-            if clip.loop and end > length:
-                indices = (np.arange(frames) + position) % length
-                samples = clip.samples[indices]
-                clip.position = end % length
-            elif position < length:
-                samples = clip.samples[position:end]
-                clip.position = position + len(samples)
-                if clip.loop:
-                    clip.position %= length
-        if samples is not None:
-            preset = samples * self.clip_gain
-            outdata[:len(preset)] += preset
-            if monitor_audio is not None and monitor_clip:
-                monitor_audio[:len(preset)] += preset
+        self._mix_presets(self.clips, outdata, frames, monitor_audio if monitor_clip else None)
 
         system = self.system_inputs
         if system:

@@ -6,7 +6,7 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 
 从 [GitHub Releases](https://github.com/ZRY233/Z-Mixer/releases/latest) 下载适合你电脑架构的 Windows EXE，放进可写入的文件夹后双击运行。EXE 自带运行环境和预设音频。首次启动会在 EXE 旁边生成 `audio` 目录和 `config.json`。
 
-每次启动时，Z-Mixer 会在后台检查 GitHub Releases。也可以点击左上角「Z-Mixer」，在「关于」窗口里手动「检查更新」。发现版本更高且架构匹配的 EXE 时，会提示打开对应的下载页面。
+默认启动时会在后台检查 GitHub Releases。点击左上角「Z-Mixer」，可在「关于」窗口开关自动检查、选择更新渠道或手动「检查更新」。默认渠道只检查正式版，Beta 渠道也检查 Beta 版。发现版本更高且架构匹配的 EXE 时，会提示打开对应的下载页面。
 
 1. 安装 [VB-CABLE](https://vb-audio.com/Cable/) 后打开 Z-Mixer。
 2. 在 Z-Mixer 里将「麦克风输入」设为实体麦克风，「混音输出」设为 `CABLE Input`。
@@ -14,6 +14,8 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 4. 双击预设即可播放。开启混音时，预设会送到 `CABLE Output`。关闭混音时，双击会用本机耳机或扬声器试听，也可以点击「试听」按钮。
 
 在「音频预设」里点击「快捷键」，双击要绑定的预设即可录入，也可以选中预设后点击「录入快捷键」。直接按下单键或组合键，或在「手动选择」里选键、按需勾选 Ctrl、Alt、Shift，再点击「应用」。录入时可点击「取消录入」。工具在后台也能按键播放，绑定会保存到 `config.json`。
+
+勾选「并行播放」后，播放或试听另一段预设时会继续播放已有的音频。正在播的预设在列表中加粗，条目底色显示播放进度。右键点击该行即可停止。也可以选中预设后点击「停止播放」或「停止试听」。
 
 开启混音前可以在「麦克风规格」里调整采样率、声道和位深。采样率用于本工具的整条混音流，所选声道和位深用于麦克风输入。开启混音后，界面会显示当前使用的规格。
 
@@ -39,7 +41,7 @@ Windows 上的 Python 界面，把实体麦克风和选中的预设音频混在�
 
 ## 从源码运行和打包
 
-在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动会创建 `.venv` 并安装依赖。以下命令会在 `dist` 目录生成单文件 EXE，例如 `Z-Mixer-Windows-x64-26.0.exe`。
+在 Windows 上安装 Python 后，双击 `start.cmd`。首次启动会创建 `.venv` 并安装依赖。以下命令会在 `dist` 目录生成单文件 EXE，例如 `Z-Mixer-Windows-x64-26.1.exe`。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install PyInstaller
