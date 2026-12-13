@@ -16,11 +16,14 @@ import webbrowser
 import sounddevice as sd
 
 from app_info import APP_NAME, APP_VERSION, REPOSITORY, REPOSITORY_URL
+from audio_catalog import AUDIO_SUFFIXES
+from audio_library import AudioLibraryWindow
 from mixer import Mixer, audio_devices, load_clip, preview_output_device
 from preset_grid import PresetGrid
 from preset_hotkeys import GlobalHotkeys, Hotkey, HotkeyWindow
 from process_activity import VisibleProcessActivity
 from process_picker import ProcessPicker
+from recycle_bin import recycle_file
 from ui_theme import THEME_LABELS, set_title_bar_mode, setup_styles, system_prefers_dark
 from update_checker import check_for_update_async
 from windows_apps import AudioTarget, running_audio_apps
@@ -28,7 +31,6 @@ from windows_apps import AudioTarget, running_audio_apps
 
 WINDOWS_APP_ID = 'ZRY233.ZMixer'
 AUTHOR_WEBSITE = 'https://zhangruiyang.top'
-AUDIO_WEBSITE = 'https://z-mixer.zhangruiyang.top'
 RESOURCE_DIRECTORY = Path(__file__).resolve().parent
 APP_ICON = RESOURCE_DIRECTORY / 'assets' / 'Z-Mixer.ico'
 ABOUT_ICON = APP_ICON.with_name('Z-Mixer-about.png')
@@ -36,7 +38,6 @@ APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', 
 SETTINGS = APP_DIRECTORY / 'config.json'
 LEGACY_SETTINGS = Path(os.getenv('LOCALAPPDATA') or Path.home()) / 'StreamTool' / 'settings.json'
 AUDIO_DIRECTORY = APP_DIRECTORY / 'audio'
-AUDIO_SUFFIXES = ('.wav', '.mp3', '.flac', '.ogg', '.aif', '.aiff')
 CABLE_URL = 'https://vb-audio.com/Cable/'
 INPUT_RATES = {'自动': None, '16 kHz': 16000, '32 kHz': 32000, '44.1 kHz': 44100, '48 kHz': 48000, '96 kHz': 96000}
 INPUT_CHANNELS = {'自动': None, '单声道': 1, '立体声': 2}
@@ -74,6 +75,7 @@ class MixerWindow:
         self.audio_source_hint = None
         self.audio_source_hint_job = None
         self.about_window = None
+        self.audio_library = None
         self.update_check = None
         self.manual_update_requested = False
         self.presets = []
@@ -114,6 +116,7 @@ class MixerWindow:
         self.loop = tk.BooleanVar(value=saved.get('loop') is True)
         self.parallel_playback = tk.BooleanVar(value=saved.get('parallel_playback') is True)
         self.filenames_only = tk.BooleanVar(value=saved.get('filenames_only') is True)
+        self.input_spec_collapsed = saved.get('input_spec_collapsed') is not False
         remembered_sources = saved.get('system_audio_sources')
         self.saved_system_sources = {'enabled': False, 'mode': 'none', 'programs': []}
         if isinstance(remembered_sources, dict):
@@ -160,6 +163,8 @@ class MixerWindow:
         top = max(0, (root.winfo_screenheight() - height) // 2)
         root.minsize(720, max(600, height - 60))
         root.geometry(f'{width}x{height}+{left}+{top}')
+        # Size the window for the expanded controls before restoring a compact layout.
+        self._apply_input_spec_layout()
         root.deiconify()
         self._tick()
         if self.settings_error:
@@ -351,6 +356,12 @@ class MixerWindow:
         self.system_amount = self._gain_control(gains, 2, '系统音量', self.system_volume, (10, 0))
         self._build_audio_options(gains)
 
+    def _open_audio_library(self):
+        if self.audio_library is None:
+            self.audio_library = AudioLibraryWindow(self)
+        self.audio_library.lift()
+        self.audio_library.table.focus_set()
+
     def _build_library(self, parent):
         library = ttk.Frame(parent, padding=(16, 11), style='Card.TFrame')
         library.grid(row=3, column=0, sticky='nsew')
@@ -363,7 +374,7 @@ class MixerWindow:
         heading.grid(row=0, column=0, sticky='w', padx=(0, 8))
         ttk.Label(heading, text='音频预设', style='Section.TLabel').pack(side='left', padx=(0, 18))
         ttk.Button(heading, text='下点音频', width=0, cursor='hand2',
-                   command=lambda: webbrowser.open(AUDIO_WEBSITE)).pack(side='left')
+                   command=self._open_audio_library).pack(side='left')
         actions = ttk.Frame(toolbar)
         actions.grid(row=0, column=1, sticky='e')
         ttk.Checkbutton(actions, text='仅显示文件名', variable=self.filenames_only,
@@ -415,20 +426,58 @@ class MixerWindow:
 
     def _build_input_spec(self, parent):
         ttk.Separator(parent).grid(row=3, column=0, columnspan=2, sticky='ew', pady=(10, 8))
-        spec = ttk.Frame(parent)
-        spec.grid(row=4, column=0, columnspan=2, sticky='ew')
+        header = ttk.Frame(parent)
+        header.grid(row=4, column=0, columnspan=2, sticky='ew')
+        ttk.Label(header, text='麦克风规格', style='Section.TLabel').pack(side='left')
+        self.spec_toggle = ttk.Button(header, text='▴ 收起', width=0, style='Theme.TButton',
+                                      cursor='hand2', command=self._toggle_input_spec)
+        self.spec_toggle.pack(side='left', padx=(8, 12))
+        self.actual_spec = ttk.Label(header, style='Muted.TLabel')
+        self.actual_spec.pack(side='right')
+
+        self.spec_fields = spec = ttk.Frame(parent)
+        spec.grid(row=5, column=0, columnspan=2, sticky='ew')
         spec.columnconfigure((0, 1, 2), weight=1, uniform='spec')
-        ttk.Label(spec, text='麦克风规格', style='Section.TLabel').grid(row=0, column=0, sticky='w')
-        self.actual_spec = ttk.Label(spec, style='Muted.TLabel')
-        self.actual_spec.grid(row=0, column=1, columnspan=2, sticky='e')
         boxes = []
         for column, (label, choices) in enumerate((('采样率', INPUT_RATES), ('声道', INPUT_CHANNELS), ('位深', INPUT_FORMATS))):
             padx = (0, 8) if column < 2 else 0
-            ttk.Label(spec, text=label, style='Muted.TLabel').grid(row=1, column=column, sticky='w', pady=(4, 1))
+            ttk.Label(spec, text=label, style='Muted.TLabel').grid(row=0, column=column, sticky='w', pady=(4, 1))
             box = ttk.Combobox(spec, values=tuple(choices), state='readonly', width=12)
-            box.grid(row=2, column=column, sticky='ew', padx=padx)
+            box.grid(row=1, column=column, sticky='ew', padx=padx)
             boxes.append(box)
         self.rate_box, self.channels_box, self.depth_box = boxes
+
+    def _toggle_input_spec(self):
+        self.input_spec_collapsed = not self.input_spec_collapsed
+        self._apply_input_spec_layout()
+        self._save_settings()
+
+    def _apply_input_spec_layout(self):
+        if self.input_spec_collapsed:
+            self.spec_fields.grid_remove()
+            self.spec_toggle.configure(text='▾ 展开')
+        else:
+            self.spec_fields.grid()
+            self.spec_toggle.configure(text='▴ 收起')
+        self._update_input_spec_summary()
+
+    def _update_input_spec_summary(self):
+        stream = self.mixer.stream
+        if stream is not None:
+            channels = '单声道' if stream.channels[0] == 1 else '立体声'
+            depth = '16 位整数' if stream.dtype[0] == 'int16' else '32 位浮点'
+            text = f'当前  {stream.samplerate:g} Hz · {channels} · {depth}'
+        elif self.input_spec_collapsed:
+            rate = self.rate_box.get()
+            channels = self.channels_box.get()
+            if rate == '自动':
+                rate = '采样率自动'
+            if channels == '自动':
+                channels = '声道自动'
+            text = f'{rate} · {channels} · {self.depth_box.get()}'
+        else:
+            text = ''
+        self.actual_spec.configure(text=text)
 
     def _build_audio_options(self, parent):
         ttk.Separator(parent).grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 5))
@@ -663,6 +712,7 @@ class MixerWindow:
         self.channels_box.configure(values=choices)
         if self.channels_box.current() < 0:
             self.channels_box.current(0)
+        self._update_input_spec_summary()
 
     def _gain_control(self, parent, column, title, variable, padx, mic=False):
         group = ttk.Frame(parent)
@@ -849,6 +899,7 @@ class MixerWindow:
             'input_rate': INPUT_RATES[self.rate_box.get()],
             'input_channels': INPUT_CHANNELS[self.channels_box.get()],
             'input_dtype': INPUT_FORMATS[self.depth_box.get()],
+            'input_spec_collapsed': self.input_spec_collapsed,
             'mic_volume': self.mic_volume.get(), 'clip_volume': self.clip_volume.get(),
             'system_volume': self.system_volume.get(),
             'system_audio_sources': self.saved_system_sources,
@@ -923,6 +974,8 @@ class MixerWindow:
             self.mixer.clips = {path: clip for path, clip in self.mixer.clips.items() if path not in removed}
             self.mixer.preview_clips = {path: clip for path, clip in self.mixer.preview_clips.items()
                                         if path not in removed}
+            if self.audio_library is not None:
+                self.audio_library.presets_removed(removed)
         index = None
         if self.presets:
             index = self.preset_indices.get(selected, min(previous_index, len(self.presets) - 1))
@@ -997,13 +1050,72 @@ class MixerWindow:
         self._refresh_presets(paths[0])
         self._save_settings()
 
+    def _ask_remove_preset(self, path, external):
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title('移除音频预设')
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+        choice = None
+
+        def choose(action):
+            nonlocal choice
+            choice = action
+            dialog.destroy()
+
+        panel = ttk.Frame(dialog, padding=(20, 16))
+        panel.pack(fill='both', expand=True)
+        title = '如何移除导入的音频？' if external else '移除此预设会删除 audio 目录中的文件'
+        ttk.Label(panel, text=title, style='Section.TLabel').pack(anchor='w')
+        ttk.Label(panel, text=str(path), wraplength=520, style='Muted.TLabel').pack(anchor='w', pady=(8, 12))
+        if external:
+            detail = ('「仅移除记录」会保留原文件。\n'
+                      '「同时删除文件」会移除记录，并把原文件移到回收站。')
+        else:
+            detail = '文件会移到 Windows 回收站，你可以从回收站还原。'
+        ttk.Label(panel, text=detail, wraplength=520).pack(anchor='w')
+        buttons = ttk.Frame(panel)
+        buttons.pack(anchor='e', pady=(16, 0))
+        if external:
+            ttk.Button(buttons, text='仅移除记录', width=0, command=lambda: choose('record')).pack(side='left')
+        ttk.Button(buttons, text='同时删除文件' if external else '删除文件', width=0, style='Danger.TButton',
+                   command=lambda: choose('recycle')).pack(side='left', padx=(8, 0))
+        cancel = ttk.Button(buttons, text='取消', width=0, command=dialog.destroy)
+        cancel.pack(side='left', padx=(8, 0))
+
+        dialog.update_idletasks()
+        left = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_reqwidth()) // 2
+        top = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
+        dialog.geometry(f'+{max(0, left)}+{max(0, top)}')
+        dialog.deiconify()
+        dialog.grab_set()
+        cancel.focus_set()
+        self.root.wait_window(dialog)
+        return choice
+
     def _remove_preset(self):
         path = self._selected_preset()
-        if path in self.manual_presets:
+        external = path in self.manual_presets
+        if not external and (path not in self.folder_presets or not self._is_folder_audio(path)):
+            return
+        action = self._ask_remove_preset(path, external)
+        if action is None:
+            return
+        if action == 'recycle':
+            try:
+                recycle_file(path)
+            except OSError as error:
+                messagebox.showerror('无法移到回收站', str(error), parent=self.root)
+                return
+        if external:
             self.manual_presets.remove(path)
-            self.preset_hotkeys.pop(path, None)
-            self._refresh_presets()
-            self._save_settings()
+        else:
+            self.folder_presets = self._read_audio_directory()
+        self._stop_preset(path)
+        self.preset_hotkeys.pop(path, None)
+        self._refresh_presets()
+        self._save_settings()
 
     def _set_running(self, running):
         self.connection_status.configure(text='●  正在混音' if running else '○  混音已停止',
@@ -1012,13 +1124,7 @@ class MixerWindow:
                                      style='TButton' if running else 'Accent.TButton')
         for box in (self.mic_box, self.output_box, self.rate_box, self.channels_box, self.depth_box):
             box.configure(state='disabled' if running else 'readonly')
-        spec = ''
-        if running:
-            stream = self.mixer.stream
-            channel_label = '单声道' if stream.channels[0] == 1 else '立体声'
-            depth_label = '16 位整数' if stream.dtype[0] == 'int16' else '32 位浮点'
-            spec = f'当前  {stream.samplerate:g} Hz · {channel_label} · {depth_label}'
-        self.actual_spec.configure(text=spec)
+        self._update_input_spec_summary()
         self._update_play_buttons()
 
     def _toggle(self):
@@ -1116,7 +1222,7 @@ class MixerWindow:
                 self.mixer.stop_preview()
         self._update_play_buttons()
 
-    def _preview_selected(self, path=None):
+    def _preview_selected(self, path=None, *, source=None):
         path = path or self._selected_preset()
         if path is None:
             return
@@ -1127,7 +1233,8 @@ class MixerWindow:
             self.mixer.stop_preview()
             self.preview_pending.clear()
         self.preview_pending.pop(path, None)
-        self.preview_pending[path] = read_clip_async(path, self.preview_device.sample_rate)
+        self.preview_pending[path] = read_clip_async(source if source is not None else path,
+                                                     self.preview_device.sample_rate)
         self._update_play_buttons()
 
     def _refresh_preset_progress(self):
@@ -1143,7 +1250,7 @@ class MixerWindow:
     def _update_play_buttons(self):
         self._refresh_preset_progress()
         path = self._selected_preset()
-        self.remove_button.configure(state='normal' if path in self.manual_presets else 'disabled')
+        self.remove_button.configure(state='normal' if path is not None else 'disabled')
         can_play = path is not None and self.mixer.stream is not None
         playing = self._is_playing(path, self.pending, self.mixer.clips)
         self.play_button.configure(text='停止播放' if playing else '播放选中',
@@ -1233,6 +1340,8 @@ class MixerWindow:
         self._poll_preset_hotkeys()
         self._poll_update_check()
         self._poll_preview()
+        if self.audio_library is not None:
+            self.audio_library.poll()
         self._poll_playback()
         self._refresh_preset_progress()
         for meter, level in zip((self.mic_meter, self.out_meter), self.mixer.levels):
@@ -1296,8 +1405,8 @@ class MixerWindow:
                 about.update_channel_box.configure(state='readonly')
                 if result.update is not None:
                     status = f'发现新版本 {result.update.version}。'
-                elif result.failed:
-                    status = '暂时无法检查更新，请稍后重试。'
+                elif result.error:
+                    status = result.error
                 else:
                     status = '当前没有适用的更新。'
                 about.update_status.set(status)

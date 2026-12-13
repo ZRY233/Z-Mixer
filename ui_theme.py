@@ -65,6 +65,9 @@ def setup_styles(root, dark):
     style.configure('MonitorSources.TFrame', background=colors.control, borderwidth=1, relief='solid')
     style.configure('Page.TFrame', background=colors.background)
     style.configure('TLabel', background=colors.panel, foreground=colors.text)
+    style.configure('TEntry', fieldbackground=colors.control, foreground=colors.text,
+                    insertcolor=colors.text, padding=6, selectbackground=colors.selection,
+                    selectforeground=colors.text)
     style.configure('Page.TLabel', background=colors.background, foreground=colors.muted)
     style.configure('Title.TButton', background=colors.background, foreground=colors.text, font=(FONT, 23, 'bold'),
                     borderwidth=0, relief='flat', padding=0, anchor='w', focuscolor=colors.accent)
@@ -83,6 +86,10 @@ def setup_styles(root, dark):
                     lightcolor=colors.accent, darkcolor=colors.accent, bordercolor=colors.accent,
                     focuscolor=colors.accent_text)
     style.map('Accent.TButton', background=[('active', colors.accent_hover), ('pressed', colors.accent_hover)])
+    danger = '#cf303b' if dark else '#c62834'
+    style.configure('Danger.TButton', background=danger, foreground='#ffffff', font=(FONT, 10, 'bold'),
+                    lightcolor=danger, darkcolor=danger, bordercolor=danger, focuscolor='#ffffff')
+    style.map('Danger.TButton', background=[('pressed', '#8c1520'), ('active', '#ad1f2a')])
     style.configure('TCombobox', background=colors.control, fieldbackground=colors.control, arrowcolor=colors.text,
                     padding=6, selectbackground=colors.control, selectforeground=colors.text)
     style.map('TCombobox', background=[('active', colors.hover)],

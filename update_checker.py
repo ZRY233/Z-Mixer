@@ -1,11 +1,16 @@
 from dataclasses import dataclass
+from datetime import datetime
 from http.client import HTTPException
 from itertools import count
 import json
 from queue import SimpleQueue
 import re
+import socket
+import ssl
 from sysconfig import get_platform
 from threading import Thread
+from time import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -26,7 +31,68 @@ class AvailableUpdate:
 @dataclass(frozen=True)
 class UpdateCheckResult:
     update: AvailableUpdate | None = None
-    failed: bool = False
+    error: str = ''
+
+
+def _rate_limit_message(headers):
+    now = time()
+    retry_at = []
+    try:
+        retry_at.append(now + int(headers.get('Retry-After', '0')))
+    except ValueError:
+        pass
+    if headers.get('X-RateLimit-Remaining') == '0':
+        try:
+            retry_at.append(int(headers.get('X-RateLimit-Reset', '0')))
+        except ValueError:
+            pass
+    next_attempt = max(retry_at, default=0)
+    if next_attempt > now:
+        try:
+            local_time = datetime.fromtimestamp(next_attempt).strftime('%m-%d %H:%M:%S')
+        except (OverflowError, OSError, ValueError):
+            pass
+        else:
+            return f'GitHub 请求已限流，请在 {local_time} 后重试。'
+    return 'GitHub 请求已限流，请稍后重试。'
+
+
+def _update_error_message(error):
+    if isinstance(error, HTTPError):
+        with error:
+            if error.code in (403, 429):
+                headers = error.headers or {}
+                limited = (error.code == 429 or headers.get('X-RateLimit-Remaining') == '0'
+                           or bool(headers.get('Retry-After')))
+                if not limited:
+                    try:
+                        limited = b'rate limit' in error.read(4096).lower()
+                    except (HTTPException, OSError):
+                        pass
+                if limited:
+                    return _rate_limit_message(headers)
+            if error.code == 404:
+                return '找不到 GitHub 发布列表（HTTP 404）。'
+            if error.code in (401, 403):
+                return f'GitHub 拒绝访问发布列表（HTTP {error.code}）。'
+            if 500 <= error.code < 600:
+                return f'GitHub 服务暂时异常（HTTP {error.code}）。'
+            return f'GitHub 返回 HTTP {error.code}，无法读取发布列表。'
+
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, TimeoutError):
+        return '连接 GitHub 超时。'
+    if isinstance(reason, socket.gaierror):
+        return '无法解析 GitHub 域名（DNS）。'
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return 'GitHub 的 HTTPS 证书验证失败。'
+    if isinstance(reason, ssl.SSLError):
+        return '与 GitHub 建立 HTTPS 连接失败。'
+    if isinstance(reason, HTTPException):
+        return 'GitHub 响应中断。'
+    if isinstance(reason, ValueError):
+        return 'GitHub 返回的发布列表格式无法识别。'
+    return '无法连接到 GitHub，请检查网络连接。'
 
 
 def _version_key(version):
@@ -57,8 +123,10 @@ def _published_releases():
 def check_for_update(channel='stable'):
     architecture = WINDOWS_ARCHITECTURES.get(get_platform())
     best_version = _version_key(APP_VERSION)
-    if architecture is None or best_version is None:
-        return UpdateCheckResult(failed=True)
+    if architecture is None:
+        return UpdateCheckResult(error='无法识别当前的 Windows 架构。')
+    if best_version is None:
+        return UpdateCheckResult(error='无法识别当前的软件版本号。')
 
     prefix = f'{APP_NAME}-Windows-{architecture}-'
     available_update = None
@@ -88,8 +156,8 @@ def check_for_update(channel='stable'):
                 best_version = key
                 available_update = AvailableUpdate(
                     version.replace('-', ' '), f'{REPOSITORY_URL}/releases/tag/{quote(tag, safe="")}')
-    except (OSError, HTTPException, ValueError):
-        return UpdateCheckResult(available_update, failed=True)
+    except (OSError, HTTPException, ValueError) as error:
+        return UpdateCheckResult(available_update, _update_error_message(error))
     return UpdateCheckResult(available_update)
 
 
