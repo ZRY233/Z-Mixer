@@ -13,7 +13,7 @@ class PresetGrid(tk.Canvas):
         self.header = tk.Canvas(parent, width=1, height=self.heading_font.metrics('linespace') + 8,
                                 borderwidth=0, highlightthickness=0)
         self.header.grid(row=0, column=0, sticky='ew')
-        self.header.bind('<Configure>', self._draw_header)
+        self.header.bind('<Configure>', self._schedule_draw)
         self.header.bind('<Motion>', self._header_cursor)
         self.header.bind('<Button-1>', self._start_column_resize)
         self.header.bind('<B1-Motion>', self._resize_columns)
@@ -31,13 +31,18 @@ class PresetGrid(tk.Canvas):
         self.pointer = None
         self.columns = 1
         self.cell_width = 1
-        self.drawn_width = 0
+        self._visible = range(0)
+        self._draw_job = None
+        self._layout_dirty = False
+        self._reveal_selection = False
+        self._scrollbar = None
+        self.configure(yscrollcommand=self._scrolled)
         self.on_selection = on_selection
         self.on_play = on_play
         self.on_stop = on_stop
         self._refresh_colors()
         self.bind('<<ThemeChanged>>', self._refresh_colors)
-        self.bind('<Configure>', self._draw)
+        self.bind('<Configure>', self._schedule_draw)
         self.bind('<Motion>', self._mouse_moved)
         self.bind('<Leave>', self._mouse_left)
         self.bind('<Button-1>', self._click)
@@ -59,15 +64,28 @@ class PresetGrid(tk.Canvas):
         self.border = style.lookup('Treeview', 'bordercolor')
         self.configure(background=self.background, highlightbackground=self.border,
                        highlightcolor=style.lookup('TButton', 'focuscolor'))
-        self._draw()
-        self._draw_header()
+        self._schedule_draw()
+
+    def set_scrollbar(self, scrollbar):
+        self._scrollbar = scrollbar
+        scrollbar.configure(command=self.yview)
+
+    def _scrolled(self, first, last):
+        if self._scrollbar is not None:
+            self._scrollbar.set(first, last)
+        self._schedule_draw(layout=False)
+
+    def _schedule_draw(self, _event=None, *, layout=True, reveal=False):
+        self._layout_dirty |= layout
+        self._reveal_selection |= reveal
+        if self._draw_job is None:
+            self._draw_job = self.after_idle(self._draw)
 
     def set_entries(self, entries, selected):
         self.entries = tuple(entries)
         self.index = selected
         self.progress = {}
-        self._draw()
-        self.see_selection()
+        self._schedule_draw(reveal=True)
 
     def set_compact(self, compact):
         self.compact = compact
@@ -75,19 +93,21 @@ class PresetGrid(tk.Canvas):
             self.header.grid_remove()
         else:
             self.header.grid()
-        self._draw()
-        self.see_selection()
+        self._schedule_draw(reveal=True)
 
     def set_progress(self, progress):
         previous = self.progress
         self.progress = progress
         for index in previous.keys() ^ progress.keys():
+            if index not in self._visible:
+                continue
             name, folder = self.entries[index]
             self.itemconfigure(f'name{index}', **self._text_options(index, name, self._name_width()))
             if not self.compact:
                 self.itemconfigure(f'folder{index}', **self._text_options(index, folder, self.cell_width - self._name_width()))
         for index in previous.keys() | progress.keys():
-            self._draw_progress(index)
+            if index in self._visible:
+                self._draw_progress(index)
 
     def select(self, index):
         previous = self.index
@@ -136,23 +156,34 @@ class PresetGrid(tk.Canvas):
             if index is not None:
                 self.itemconfigure(f'cell{index}', fill=self._cell_color(index))
 
-    def _draw(self, event=None):
+    def _draw(self):
+        self._draw_job = None
         width = self.winfo_width() - 2
         if width < 1:
             return
-        if event is not None and width == self.drawn_width:
+        layout = self._layout_dirty
+        if layout:
+            self._layout_dirty = False
+            previous_columns = self.columns
+            self.columns = max(1, width // self.minimum_cell_width) if self.compact else 1
+            self.cell_width = width / self.columns
             self._fit_scroll_region(width)
-            self._update_hover()
+            if self._reveal_selection or self.columns != previous_columns:
+                self.see_selection()
+            self._reveal_selection = False
+            self._draw_header()
+        self._update_hover()
+        # Keep one extra row at either edge, independent of the number of presets.
+        first = max(0, int(self.canvasy(1) // self.row_height) - 1)
+        last = int(self.canvasy(self.winfo_height()) // self.row_height) + 2
+        visible = range(first * self.columns, min(last * self.columns, len(self.entries)))
+        if not layout and visible == self._visible:
             return
-        self.drawn_width = width
-        previous_columns = self.columns
-        self.columns = max(1, width // self.minimum_cell_width) if self.compact else 1
-        self.cell_width = width / self.columns
+        self._visible = visible
         self.delete('all')
         self.progress_widths.clear()
-        self._fit_scroll_region(width)
-        self._update_hover()
-        for index, (name, folder) in enumerate(self.entries):
+        for index in visible:
+            name, folder = self.entries[index]
             row, column = divmod(index, self.columns)
             left, top = column * self.cell_width, row * self.row_height
             right, bottom = left + self.cell_width, top + self.row_height
@@ -170,9 +201,6 @@ class PresetGrid(tk.Canvas):
                 self.create_text(split + 7, top + self.row_height / 2, anchor='w', tags=(f'folder{index}',),
                                  fill=self.text_color,
                                  **self._text_options(index, folder, self.cell_width - self._name_width()))
-        self._draw_header()
-        if self.columns != previous_columns:
-            self.see_selection()
 
     def _fit_scroll_region(self, width):
         rows = (len(self.entries) + self.columns - 1) // self.columns
@@ -217,7 +245,7 @@ class PresetGrid(tk.Canvas):
         if self.resizing_column:
             width = max(1, self.header.winfo_width() - 2)
             self.file_column_ratio = max(0.0, min(1.0, (event.x - 1) / width))
-            self._draw()
+            self._schedule_draw()
 
     def _draw_progress(self, index):
         pixels = round(self.cell_width * self.progress.get(index, 0))

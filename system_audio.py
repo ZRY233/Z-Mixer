@@ -2,7 +2,7 @@
 
 from ctypes import (
     HRESULT, POINTER, OleDLL, Structure, WinDLL, WinError, addressof, byref,
-    c_int, c_int64, c_uint64, c_void_p, sizeof, string_at,
+    c_int, c_int16, c_int64, c_uint64, c_void_p, sizeof,
 )
 from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, WORD
 from os import getpid
@@ -135,6 +135,7 @@ class SystemAudioCapture:
         self.ready = Event()
         self.error = None
         self._stop = Event()
+        self._samples = np.empty((2048, 2), dtype=np.float32)
         self._thread = Thread(target=self._run, name='Windows playback capture', daemon=True)
 
     def start(self):
@@ -142,7 +143,10 @@ class SystemAudioCapture:
 
     def stop(self):
         self._stop.set()
-        self._thread.join(timeout=0.5)
+
+    def wait_stopped(self, timeout=0):
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def _audio_client(self):
         handler = ActivationHandler(self.process_id)
@@ -202,11 +206,16 @@ class SystemAudioCapture:
         while not self._stop.is_set() and capture.GetNextPacketSize():
             address, frames, flags = capture.GetBuffer(None, None)
             try:
+                if frames > len(self._samples):
+                    self._samples = np.empty((frames, 2), dtype=np.float32)
+                samples = self._samples[:frames]
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT:
-                    samples = np.zeros((frames, 2), dtype=np.float32)
+                    samples.fill(0)
                 else:
-                    pcm = np.frombuffer(string_at(address, frames * 4), dtype='<i2')
-                    samples = pcm.reshape(-1, 2).astype(np.float32) / 32768
+                    # The PCM pointer expires at ReleaseBuffer. Convert into owned storage first.
+                    pcm = (c_int16 * (frames * 2)).from_address(address)
+                    np.multiply(np.frombuffer(pcm, dtype='<i2').reshape(-1, 2), 1 / 32768,
+                                out=samples, dtype=np.float32)
             finally:
                 capture.ReleaseBuffer(frames)
-            self.receive(samples)
+            self.receive(samples)  # AudioBuffer.write copies synchronously.

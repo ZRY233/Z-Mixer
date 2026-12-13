@@ -1,13 +1,11 @@
 import ctypes
-import json
 import math
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
+from queue import Empty
 from shutil import copytree
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import Thread
+from tempfile import TemporaryDirectory
 from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
@@ -17,22 +15,29 @@ import sounddevice as sd
 
 from app_info import APP_NAME, APP_VERSION, REPOSITORY, REPOSITORY_URL
 from audio_catalog import AUDIO_SUFFIXES
+from audio_directory import DirectoryWatcher
 from audio_library import AudioLibraryWindow
-from mixer import Mixer, audio_devices, load_clip, preview_output_device
+from audio_sources import AudioSources
+from device_watch import DeviceWatch, reset_audio_devices
+from mixer import Mixer, audio_devices, preview_output_device
+from playback import PlaybackController
 from preset_grid import PresetGrid
 from preset_hotkeys import GlobalHotkeys, Hotkey, HotkeyWindow
 from process_activity import VisibleProcessActivity
 from process_picker import ProcessPicker
 from recycle_bin import recycle_file
+from settings import SettingsStore, saved_volume
+from system_tray import SystemTray
 from ui_theme import THEME_LABELS, set_title_bar_mode, setup_styles, system_prefers_dark
 from update_checker import check_for_update_async
-from windows_apps import AudioTarget, running_audio_apps
+from windows_apps import running_audio_apps
 
 
 WINDOWS_APP_ID = 'ZRY233.ZMixer'
 AUTHOR_WEBSITE = 'https://zhangruiyang.top'
 RESOURCE_DIRECTORY = Path(__file__).resolve().parent
 APP_ICON = RESOURCE_DIRECTORY / 'assets' / 'Z-Mixer.ico'
+RUNNING_ICON = APP_ICON.with_name('Z-Mixer-running.ico')
 ABOUT_ICON = APP_ICON.with_name('Z-Mixer-about.png')
 APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else RESOURCE_DIRECTORY
 SETTINGS = APP_DIRECTORY / 'config.json'
@@ -49,28 +54,20 @@ SYSTEM_AUDIO_SPINNER = ('│', '╱', '─', '╲')
 UPDATE_CHANNELS = {'stable': '正式版', 'beta': 'Beta 版'}
 
 
-def read_clip_async(path, sample_rate):
-    result = SimpleQueue()
-
-    def read_audio():
-        try:
-            result.put(load_clip(path, sample_rate))
-        except Exception as error:
-            result.put(error)
-
-    Thread(target=read_audio, daemon=True).start()
-    return result
-
-
 class MixerWindow:
     def __init__(self, root, settings_path=SETTINGS, audio_directory=AUDIO_DIRECTORY):
         self.root = root
         self.settings_path = settings_path
         self.audio_directory = audio_directory
         self.mixer = Mixer()
-        self.pending = {}
-        self.preview_pending = {}
-        self.audio_targets = {}
+        self.playback = PlaybackController(self.mixer)
+        self.playback_id = None
+        self.hotkey_id = None
+        self.closed = False
+        self.save_id = None
+        self.tray = None
+        self.monitor_warning = ''
+        self.monitor_retry = 0
         self.system_status = ''
         self.audio_source_hint = None
         self.audio_source_hint_job = None
@@ -81,18 +78,18 @@ class MixerWindow:
         self.presets = []
         self.preset_indices = {}
         self.manual_presets = []
+        self.audio_watcher = DirectoryWatcher(audio_directory)
         self.folder_presets = []
         self.folder_presets = self._read_audio_directory()
         self.global_hotkeys = None
         self.hotkey_window = None
         self.active_preset_hotkeys = {}
-        self.next_audio_scan = monotonic() + 1
         self.next_theme_check = monotonic() + 1
 
-        self.settings_error = ''
-        self.invalid_settings = None
-        saved, create_settings = self._read_settings()
+        self.settings = SettingsStore(settings_path, LEGACY_SETTINGS if settings_path == SETTINGS else None)
+        saved, create_settings = self.settings.load()
         self.auto_check_updates = tk.BooleanVar(root, value=saved.get('auto_check_updates') is not False)
+        self.tray_active = saved.get('tray_active') is True
         channel = saved.get('update_channel')
         self.update_channel = channel if channel in ('stable', 'beta') else 'stable'
         theme = saved.get('theme')
@@ -109,40 +106,42 @@ class MixerWindow:
                 hotkey = Hotkey.parse(label)
                 if path and hotkey is not None:
                     self.preset_hotkeys[settings_path.parent / path] = hotkey
-        self.mic_volume = tk.DoubleVar(value=self._saved_volume(saved, 'mic_volume', 100))
-        self.clip_volume = tk.DoubleVar(value=self._saved_volume(saved, 'clip_volume', 65))
-        self.system_volume = tk.DoubleVar(value=self._saved_volume(saved, 'system_volume', 75))
+        self.mic_volume = tk.DoubleVar(value=saved_volume(saved, 'mic_volume', 100))
+        self.clip_volume = tk.DoubleVar(value=saved_volume(saved, 'clip_volume', 65))
+        self.normalize_presets = tk.BooleanVar(value=saved.get('normalize_presets') is True)
+        self.system_volume = tk.DoubleVar(value=saved_volume(saved, 'system_volume', 75))
         self.mute = tk.BooleanVar(value=saved.get('mute') is True)
         self.loop = tk.BooleanVar(value=saved.get('loop') is True)
         self.parallel_playback = tk.BooleanVar(value=saved.get('parallel_playback') is True)
         self.filenames_only = tk.BooleanVar(value=saved.get('filenames_only') is True)
         self.input_spec_collapsed = saved.get('input_spec_collapsed') is not False
-        remembered_sources = saved.get('system_audio_sources')
-        self.saved_system_sources = {'enabled': False, 'mode': 'none', 'programs': []}
-        if isinstance(remembered_sources, dict):
-            self.saved_system_sources.update(remembered_sources)
-        self.use_system_audio = tk.BooleanVar(value=self.saved_system_sources['enabled'] is True)
-        self.capture_all_system_audio = self.saved_system_sources['mode'] == 'all'
-        self._load_configured_audio_targets()
+        self.sources = AudioSources(saved.get('system_audio_sources'))
+        self.use_system_audio = tk.BooleanVar(value=self.sources.settings['enabled'])
+        self.sources.restore()
         self.use_monitor = tk.BooleanVar(value=saved.get('monitor') is True)
+        self.monitor_name = saved.get('monitor_device') if self.use_monitor.get() else None
+        if not isinstance(self.monitor_name, str):
+            self.monitor_name = None
         self.monitor_checks = [(label, key, tk.BooleanVar(value=saved.get(key, default) is True))
                                for label, key, default in MONITOR_OPTIONS]
         self.routing_help = tk.StringVar()
         self.playback_status = tk.StringVar(value='支持 WAV、MP3、FLAC、OGG 和 AIFF')
+        self.device_watch = DeviceWatch()
         self.inputs, self.outputs, default_input, default_output = audio_devices()
         self.preview_device = preview_output_device(self.outputs, default_output)
         self.destination_names = {device.name.casefold(): device.name for device in self.inputs}
 
         root.title(APP_NAME)
-        root.iconbitmap(str(APP_ICON))
         root.iconbitmap(default=str(APP_ICON))
-        root.protocol('WM_DELETE_WINDOW', self.close)
+        root.protocol('WM_DELETE_WINDOW', self._close_window)
         root.withdraw()
         setup_styles(root, self.dark_theme)
         root.bind('<Map>', self._style_window_title_bar, add='+')
         root.bind_class('Toplevel', '<Map>', self._style_window_title_bar, add='+')
         self._build()
-        self._select_initial_devices(saved, default_input)
+        self.preferred = {key: saved.get(key) if isinstance(saved.get(key), str) else ''
+                          for key in ('microphone', 'output')}
+        self._select_initial_devices(default_input)
         for box, choices, key in (
             (self.rate_box, INPUT_RATES, 'input_rate'),
             (self.channels_box, INPUT_CHANNELS, 'input_channels'),
@@ -166,47 +165,21 @@ class MixerWindow:
         # Size the window for the expanded controls before restoring a compact layout.
         self._apply_input_spec_layout()
         root.deiconify()
+        self.tray = SystemTray(root.winfo_id(), APP_ICON, RUNNING_ICON)
+        for variable in (self.mic_volume, self.clip_volume, self.system_volume, self.mute, self.loop,
+                         self.normalize_presets,
+                         self.filenames_only, self.use_monitor, *(var for _, _, var in self.monitor_checks)):
+            variable.trace_add('write', self._schedule_save)
+        for box in (self.rate_box, self.channels_box, self.depth_box):
+            box.bind('<<ComboboxSelected>>', self._schedule_save, add='+')
         self._tick()
-        if self.settings_error:
-            messagebox.showwarning('无法重建配置', f'本次启动使用默认设置。\n\n{self.settings_error}',
+        if self.settings.read_error:
+            messagebox.showwarning('无法重建配置', f'本次启动使用默认设置。\n\n{self.settings.read_error}',
                                    parent=root)
         elif create_settings:
             self._save_settings()
         if self.auto_check_updates.get():
             self.update_check = check_for_update_async(self.update_channel)
-
-    def _read_settings(self):
-        source = self.settings_path
-        missing = False
-        try:
-            raw = source.read_bytes()
-        except FileNotFoundError:
-            if source != SETTINGS:
-                return {}, True
-            missing = True
-            source = LEGACY_SETTINGS
-            try:
-                raw = source.read_bytes()
-            except OSError:
-                return {}, True
-        except OSError as error:
-            self.settings_error = str(error)
-            return {}, True
-
-        try:
-            saved = json.loads(raw.decode('utf-8-sig'))
-            if not isinstance(saved, dict):
-                raise ValueError('配置文件最外层应为 JSON 对象。')
-        except ValueError:
-            if source == self.settings_path:
-                self.invalid_settings = raw
-            return {}, True
-        return saved, missing
-
-    @staticmethod
-    def _saved_volume(saved, key, default):
-        value = saved.get(key)
-        return value if type(value) in (int, float) and 0 <= value <= 100 else default
 
     def _build(self):
         page = ttk.Frame(self.root, style='Page.TFrame', padding=(22, 16))
@@ -240,6 +213,29 @@ class MixerWindow:
         self.theme_button = ttk.Button(meters, text=THEME_LABELS[self.theme_mode], style='Theme.TButton',
                                        width=9, command=self._cycle_theme)
         self.theme_button.grid(row=0, column=5, sticky='e', padx=(8, 0))
+
+    def _close_window(self):
+        if not self.tray_active:
+            self._request_exit()
+        elif self.tray and self.tray.available:
+            self.root.withdraw()
+        else:
+            # Keep a way back to the window if Explorer has lost the icon.
+            self.root.iconify()
+
+    def _poll_tray(self):
+        action = self.tray.poll(self.tray_active)
+        if action == 'exit':
+            self._request_exit()
+        elif action == 'toggle_active':
+            self.tray_active = not self.tray_active
+            self._save_settings()
+        elif action == 'show':
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        elif action == 'toggle':
+            self._toggle()
 
     def _style_window_title_bar(self, event):
         window = event.widget
@@ -335,12 +331,14 @@ class MixerWindow:
         routing.columnconfigure((0, 1), weight=1, uniform='endpoint')
         ttk.Label(routing, text='麦克风输入', style='Section.TLabel').grid(row=0, column=0, sticky='w')
         ttk.Label(routing, text='混音输出', style='Section.TLabel').grid(row=0, column=1, sticky='w', padx=(10, 0))
-        self.mic_box = ttk.Combobox(routing, values=[device.name for device in self.inputs], state='readonly', width=20)
-        self.output_box = ttk.Combobox(routing, values=[device.name for device in self.outputs], state='readonly', width=20)
+        self.mic_box = ttk.Combobox(routing, state='readonly', width=20, postcommand=self._refresh_devices)
+        self.output_box = ttk.Combobox(routing, state='readonly', width=20, postcommand=self._refresh_devices)
         self.mic_box.grid(row=1, column=0, sticky='ew', pady=(5, 5), padx=(0, 10))
         self.output_box.grid(row=1, column=1, sticky='ew', pady=(5, 5), padx=(10, 0))
         self.mic_box.bind('<<ComboboxSelected>>', self._update_input_channels)
         self.output_box.bind('<<ComboboxSelected>>', self._update_route)
+        for box in (self.mic_box, self.output_box):
+            box.bind('<<ComboboxSelected>>', self._device_selected, add='+')
         self.route_label = ttk.Label(routing, textvariable=self.routing_help, style='Muted.TLabel', wraplength=620)
         self.route_label.grid(row=2, column=0, columnspan=2, sticky='w')
         self.cable_button = ttk.Button(routing, text='获取虚拟声卡', command=lambda: webbrowser.open(CABLE_URL))
@@ -351,14 +349,38 @@ class MixerWindow:
         gains = ttk.Frame(parent, padding=(16, 10), style='Card.TFrame')
         gains.grid(row=2, column=0, sticky='ew', pady=(0, 10))
         gains.columnconfigure((0, 1, 2), weight=1, uniform='gain')
-        self.mic_amount = self._gain_control(gains, 0, '麦克风音量', self.mic_volume, (0, 10), mic=True)
-        self.clip_amount = self._gain_control(gains, 1, '预设音量', self.clip_volume, 5)
+        self.mic_amount = self._gain_control(gains, 0, '麦克风音量', self.mic_volume, (0, 10), ('静音', self.mute))
+        self.clip_amount = self._gain_control(gains, 1, '预设音量', self.clip_volume, 5,
+                                              ('音量均衡', self.normalize_presets))
         self.system_amount = self._gain_control(gains, 2, '系统音量', self.system_volume, (10, 0))
         self._build_audio_options(gains)
+
+        # Keep equal sliders when possible. Reserve space for the percentage
+        # and move the checkboxes below the sliders only at very narrow widths.
+        groups = [v.master for v in (self.mic_amount, self.clip_amount, self.system_amount)]
+        widths = [sum(c.winfo_reqwidth() for c in group.grid_slaves(row=0)) + 18 for group in groups]
+        checks = [group.grid_slaves(row=0, column=1)[0] for group in groups[:2]]
+        compact = None
+
+        def reflow(event):
+            nonlocal compact
+            narrow = event.width < sum(widths) + 36
+            if narrow == compact:
+                return
+            compact = narrow
+            for index, check in enumerate(checks):
+                gains.columnconfigure(index, minsize=0 if narrow else widths[index])
+                check.grid_configure(row=2 if narrow else 0, column=0 if narrow else 1,
+                                     columnspan=3 if narrow else 1)
+
+        gains.bind('<Configure>', reflow)
 
     def _open_audio_library(self):
         if self.audio_library is None:
             self.audio_library = AudioLibraryWindow(self)
+        if self.audio_library.hidden:
+            self.audio_library.hidden = False
+            self.audio_library.deiconify()
         self.audio_library.lift()
         self.audio_library.table.focus_set()
 
@@ -403,9 +425,9 @@ class MixerWindow:
         self.preset_list = PresetGrid(table, on_selection=self._update_play_buttons,
                                       on_play=self._activate_preset, on_stop=self._stop_preset_row)
         self.preset_list.grid(row=1, column=0, sticky='nsew')
-        scrollbar = ttk.Scrollbar(table, orient='vertical', command=self.preset_list.yview)
+        scrollbar = ttk.Scrollbar(table, orient='vertical')
         scrollbar.grid(row=1, column=1, sticky='ns')
-        self.preset_list.configure(yscrollcommand=scrollbar.set)
+        self.preset_list.set_scrollbar(scrollbar)
 
         controls = ttk.Frame(library)
         controls.grid(row=2, column=0, sticky='ew', pady=(8, 0))
@@ -488,7 +510,7 @@ class MixerWindow:
         monitor = ttk.Frame(controls)
         monitor.grid(row=0, column=0, sticky='w')
         ttk.Checkbutton(monitor, text='本机监听', variable=self.use_monitor,
-                        command=self._apply_audio_options).pack(side='left', padx=(0, 10))
+                        command=self._monitor_changed).pack(side='left', padx=(0, 10))
         sources = ttk.Frame(monitor, padding=(6, 2), style='MonitorSources.TFrame')
         sources.pack(side='left')
         for label, _key, variable in self.monitor_checks:
@@ -531,72 +553,23 @@ class MixerWindow:
             messagebox.showerror('无法读取正在运行的软件', str(error), parent=self.root)
             return
         listed = {app.pid for app in apps}
-        apps.extend(target.app for pid, target in self.audio_targets.items() if pid not in listed and target.alive)
-        matched, unavailable = self._match_configured_audio_sources(apps)
-        selected = self.audio_targets.keys() | matched.keys()
-        ProcessPicker(self.audio_source_button, apps, selected, self.capture_all_system_audio,
+        apps.extend(target.app for pid, target in self.sources.targets.items() if pid not in listed and target.alive)
+        matched, unavailable = self.sources.match(apps)
+        selected = self.sources.targets.keys() | matched.keys()
+        ProcessPicker(self.audio_source_button, apps, selected, self.sources.capture_all,
                       self._select_audio_apps, unavailable=unavailable)
-
-    def _load_configured_audio_targets(self):
-        if self.saved_system_sources['mode'] != 'processes' or not self.saved_system_sources['programs']:
-            return
-        try:
-            apps = running_audio_apps()
-        except OSError:
-            return
-        matched, _unavailable = self._match_configured_audio_sources(apps)
-        for pid, app in matched.items():
-            try:
-                self.audio_targets[pid] = AudioTarget(app)
-            except OSError:
-                continue
-
-    def _match_configured_audio_sources(self, apps):
-        programs = self.saved_system_sources['programs']
-        matched = {}
-        unavailable = []
-        if self.saved_system_sources['mode'] != 'processes' or not isinstance(programs, list):
-            return matched, unavailable
-
-        by_identity = {}
-        for program in programs:
-            if not isinstance(program, dict):
-                continue
-            path = program.get('path')
-            exe = program.get('executable')
-            if isinstance(path, str) and path:
-                identity = ('path', os.path.normcase(path))
-            elif isinstance(exe, str) and exe:
-                identity = ('name', exe.casefold())
-            else:
-                continue
-            by_identity.setdefault(identity, []).append(program)
-
-        for (kind, identity), group in by_identity.items():
-            candidates = [app for app in apps if (
-                os.path.normcase(app.executable_path) if kind == 'path' else app.executable.casefold()
-            ) == identity]
-            for program in group:
-                matches = candidates
-                if (len(candidates) > 1 or len(group) > 1) and program.get('title'):
-                    matches = [app for app in candidates if app.title == program['title']]
-                if len(matches) == 1 and matches[0].pid not in matched:
-                    matched[matches[0].pid] = matches[0]
-                else:
-                    unavailable.append(program)
-        return matched, unavailable
 
     def _update_audio_source_button(self):
         if self.audio_source_hint is not None:
             self._hide_audio_source_hint()
             self._show_audio_source_hint()
-        if self.capture_all_system_audio:
+        if self.sources.capture_all:
             label = ALL_SYSTEM_AUDIO
-        elif len(self.audio_targets) == 1:
-            label = next(iter(self.audio_targets.values())).app.executable
-        elif self.audio_targets:
-            label = f'{len(self.audio_targets)} 个进程'
-        elif self.saved_system_sources['mode'] == 'processes' and self.saved_system_sources['programs']:
+        elif len(self.sources.targets) == 1:
+            label = next(iter(self.sources.targets.values())).app.executable
+        elif self.sources.targets:
+            label = f'{len(self.sources.targets)} 个进程'
+        elif self.sources.settings['mode'] == 'processes' and self.sources.settings['programs']:
             label = '等待进程'
         else:
             label = '请选择进程'
@@ -625,7 +598,7 @@ class MixerWindow:
             return
         lines = []
         for pid in system:
-            target = self.audio_targets.get(pid)
+            target = self.sources.targets.get(pid)
             lines.append((pid, f'{target.app.executable} ({pid})' if target is not None else f'PID {pid}'))
 
         top = button.winfo_rooty()
@@ -669,63 +642,57 @@ class MixerWindow:
             self.audio_source_hint = None
 
     def _select_audio_apps(self, capture_all, apps, unavailable=()):
-        previous = self.audio_targets
-        targets = {}
-        failures = []
-        chosen_apps = () if capture_all else apps
-        for app in chosen_apps:
-            target = previous.get(app.pid)
-            if target is not None and target.alive and target.app.created == app.created:
-                target.app = app
-                targets[app.pid] = target
-                continue
-            try:
-                targets[app.pid] = AudioTarget(app)
-            except OSError as error:
-                failures.append(f'{app.executable} · {error}')
-        self.audio_targets = targets
-        self.capture_all_system_audio = capture_all
-        programs = [{'executable': app.executable, 'path': app.executable_path, 'title': app.title}
-                    for app in chosen_apps]
-        if not capture_all:
-            programs.extend(unavailable)
-        mode = 'all' if capture_all else ('processes' if programs else 'none')
-        self.saved_system_sources['mode'] = mode
-        self.saved_system_sources['programs'] = programs
+        failures = self.sources.select(capture_all, apps, unavailable)
         self._sync_system_audio()
         self._update_audio_source_button()
-        for pid, target in previous.items():
-            if targets.get(pid) is not target:
-                target.close()
         self._save_settings()
         if failures:
             messagebox.showerror('部分进程无法选择', '\n'.join(failures), parent=self.root)
 
     def _change_system_audio_enabled(self):
-        self.saved_system_sources['enabled'] = self.use_system_audio.get()
+        self.sources.settings['enabled'] = self.use_system_audio.get()
         self._apply_audio_options()
         self._save_settings()
 
     def _update_input_channels(self, _event=None):
         index = self.mic_box.current()
-        choices = tuple(INPUT_CHANNELS) if index >= 0 and self.inputs[index].channels >= 2 else ('自动', '单声道')
+        choices = tuple(INPUT_CHANNELS) if index < 0 or self.inputs[index].channels >= 2 else ('自动', '单声道')
         self.channels_box.configure(values=choices)
         if self.channels_box.current() < 0:
             self.channels_box.current(0)
         self._update_input_spec_summary()
 
-    def _gain_control(self, parent, column, title, variable, padx, mic=False):
+    def _gain_control(self, parent, column, title, variable, padx, option=None):
         group = ttk.Frame(parent)
         group.grid(row=0, column=column, sticky='ew', padx=padx)
         group.columnconfigure(0, weight=1)
         ttk.Label(group, text=title).grid(row=0, column=0, sticky='w')
-        if mic:
-            ttk.Checkbutton(group, text='静音', variable=self.mute, command=self._set_gains).grid(
-                row=0, column=1, padx=(0, 10))
-        value = ttk.Label(group, style='Muted.TLabel')
+        if option:
+            label, checked = option
+            ttk.Checkbutton(group, text=label, variable=checked, command=self._set_gains).grid(
+                row=0, column=1, padx=(0, 5))
+        value = ttk.Label(group, text='100%', style='Muted.TLabel')
+        group.columnconfigure(2, minsize=value.winfo_reqwidth())
         value.grid(row=0, column=2, sticky='e')
-        ttk.Scale(group, from_=0, to=100, variable=variable, command=self._set_gains).grid(
-            row=1, column=0, columnspan=3, sticky='ew', pady=(4, 2))
+
+        def change_volume(raw):
+            variable.set(round(float(raw)))
+            self._set_gains()
+
+        remainder = 0
+
+        def wheel(event):
+            nonlocal remainder
+            remainder += event.delta
+            steps = int(remainder / 120)
+            remainder -= steps * 120
+            if steps:
+                scale.set(round(variable.get()) + steps)
+            return 'break'
+
+        scale = ttk.Scale(group, from_=0, to=100, variable=variable, command=change_volume)
+        scale.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(4, 2))
+        scale.bind('<MouseWheel>', wheel)
         return value
 
     @staticmethod
@@ -745,7 +712,61 @@ class MixerWindow:
             return self.destination_names.get(target)
         return None
 
-    def _select_initial_devices(self, saved, default_input):
+    def _refresh_devices(self):
+        # Device indices are valid for one PortAudio initialization only.
+        mixer = self.mixer
+        rate = int(mixer.stream.samplerate) if mixer.stream is not None else None
+        clips = mixer.clips
+        previous = self.preview_device
+        previews = mixer.preview_clips
+        try:
+            mixer.stop_preview()
+            if rate is not None:
+                mixer.stop()
+            reset_audio_devices()
+            self.inputs, self.outputs, default_input, default_output = audio_devices()
+        except (sd.PortAudioError, OSError) as error:
+            self.inputs, self.outputs, default_input, default_output = [], [], -1, -1
+            self.playback_status.set(f'设备刷新失败，请稍后重试 · {error}')
+        self.preview_device = preview_output_device(self.outputs, default_output)
+        # Keep the cursors only when the same local output can play them at the same rate.
+        output = self.preview_device
+        if not previous or not output or (previous.name, previous.sample_rate) != (output.name, output.sample_rate):
+            self.playback.stop(set(self.playback.preview_pending), mixed=False)
+        elif previews:
+            try:
+                mixer.resume_preview(previews, output)
+            except sd.PortAudioError as error:
+                self.playback_status.set(f'试听恢复失败 · {error}')
+        self.destination_names = {device.name.casefold(): device.name for device in self.inputs}
+        self._select_initial_devices(default_input)
+        self._update_input_channels()
+        if rate is None:
+            self._update_play_buttons()
+            return
+
+        mic, out = self.mic_box.current(), self.output_box.current()
+        if min(mic, out) >= 0:
+            try:
+                self._start_stream(self.inputs[mic], self.outputs[out], rate)
+            except sd.PortAudioError as error:
+                self.playback_status.set(f'混音恢复失败 · {error}')
+            else:
+                mixer.clips = clips
+                self._apply_audio_options()
+                self._update_play_buttons()
+                return
+        else:
+            self.playback_status.set('混音设备已断开，重新连接后可开启混音')
+        self.playback.stop_mix()
+        self._set_running(False)
+
+    def _device_selected(self, event):
+        key = 'microphone' if event.widget is self.mic_box else 'output'
+        self.preferred[key] = event.widget.get()
+        self._schedule_save()
+
+    def _select_initial_devices(self, default_input):
         virtual_outputs = [device for device in self.outputs if self._target_name(device)]
         virtual_inputs = {self._target_name(device) for device in virtual_outputs}
         mic_choices = [device for device in self.inputs if device.name not in virtual_inputs]
@@ -756,18 +777,23 @@ class MixerWindow:
             (self.mic_box, self.inputs, 'microphone', default_mic),
             (self.output_box, self.outputs, 'output', default_output),
         ):
-            selected = next((device for device in devices if device.name == saved.get(key)), default)
-            if selected is not None:
-                box.current(devices.index(selected))
+            box.configure(values=[device.name for device in devices])
+            wanted = self.preferred[key]
+            if not wanted and default is not None:
+                wanted = self.preferred[key] = default.name
+            if wanted and any(device.name == wanted for device in devices):
+                box.set(wanted)
+            else:
+                box.set(f'{wanted}（未连接）' if wanted else '')
         self._update_route()
 
     def _update_route(self, _event=None):
         output_index = self.output_box.current()
         destination = self._target_name(self.outputs[output_index]) if output_index >= 0 else None
         if not self.inputs:
-            help_text = '未找到麦克风。接好设备后重新启动本程序。'
+            help_text = '未找到麦克风，连接后将自动刷新。'
         elif output_index < 0:
-            help_text = '请选择虚拟声卡的播放端。安装声卡后需重新启动本程序。'
+            help_text = '请选择虚拟声卡的播放端，连接后将自动刷新。'
         elif destination:
             help_text = f'接收软件的麦克风选 {destination}'
         else:
@@ -785,57 +811,63 @@ class MixerWindow:
     def _set_gains(self, _value=None):
         self.mixer.mic_gain = 0.0 if self.mute.get() else self.mic_volume.get() / 100
         self.mixer.clip_gain = self.clip_volume.get() / 100
+        self.mixer.normalize_presets = self.normalize_presets.get()
         self.mixer.system_gain = self.system_volume.get() / 100
         self.mic_amount.configure(text='已静音' if self.mute.get() else f'{self.mic_volume.get():.0f}%')
         self.clip_amount.configure(text=f'{self.clip_volume.get():.0f}%')
         self.system_amount.configure(text=f'{self.system_volume.get():.0f}%')
 
+    def _monitor_changed(self):
+        self.monitor_name = None
+        self._apply_audio_options()
+
     def _apply_audio_options(self, _event=None):
-        sources = tuple(variable.get() for _label, _key, variable in self.monitor_checks)
-        self.mixer.monitor_sources = sources
+        self.mixer.monitor_sources = tuple(variable.get() for _, _, variable in self.monitor_checks)
+        self.monitor_retry = 0
+        self.monitor_warning = ''
         if self.mixer.stream is None:
             return
-
         self._sync_system_audio()
+        self._sync_monitor()
 
-        if not self.use_monitor.get() or not any(sources):
-            self.mixer.stop_monitor()
-        elif self.preview_device is None:
-            self._monitor_error('请连接本机耳机或扬声器，然后重新打开工具。')
-        elif self.mixer.stream.device[1] == self.preview_device.index:
-            if not all(sources):
-                self._monitor_error('混音已直接播放到本机设备。要单独选择监听来源，请将混音输出选为虚拟扬声器。')
-        elif self.mixer.monitor_stream is None:
-            try:
-                self.mixer.start_monitor(self.preview_device)
-            except sd.PortAudioError as error:
-                self._monitor_error(str(error))
+    def _sync_monitor(self):
+        mixer = self.mixer
+        self.monitor_retry = 0
+        self.monitor_warning = ''
+        if not self.use_monitor.get() or not any(mixer.monitor_sources):
+            mixer.stop_monitor()
+            return
+        if mixer.monitor_stream is not None:
+            return
+        device = self.preview_device
+        if self.monitor_name:
+            device = next((d for d in self.outputs if d.name == self.monitor_name), None)
+        if device is None:
+            self.monitor_warning = '等待监听设备重连'
+            return
+        if mixer.stream.device[1] == device.index:
+            if not all(mixer.monitor_sources):
+                self.monitor_warning = '混音与监听输出相同'
+            return
+        self.monitor_name = device.name
+        try:
+            mixer.start_monitor(device)
+        except sd.PortAudioError:
+            self.monitor_warning = '监听暂不可用，正在重试'
+            self.monitor_retry = monotonic() + 3
 
     def _sync_system_audio(self):
         if self.mixer.stream is None:
             return
-        process_ids = ()
-        if self.use_system_audio.get():
-            if self.capture_all_system_audio:
-                process_ids = (None,)
-            else:
-                running = {pid: target.app for pid, target in self.audio_targets.items() if target.alive}
-                process_ids = tuple(pid for pid, app in running.items() if not any(
-                    parent in running and running[parent].created <= app.created for parent in app.ancestors
-                ))
-        self.mixer.set_system_audio(process_ids)
-
-    def _monitor_error(self, description):
-        self.mixer.stop_monitor()
-        self.use_monitor.set(False)
-        messagebox.showerror('无法开启本机监听', description, parent=self.root)
+        self.mixer.set_system_audio(self.sources.process_ids() if self.use_system_audio.get() else ())
 
     def _poll_audio_options(self):
+        self.mixer.reap_captures()
         errors = {pid: source.capture.error for pid, source in self.mixer.system_inputs.items() if source.capture.error}
-        removed = {pid: target for pid, target in self.audio_targets.items() if pid in errors or not target.alive}
+        removed = {pid: target for pid, target in self.sources.targets.items() if pid in errors or not target.alive}
         if removed or errors:
             for pid in removed:
-                self.audio_targets.pop(pid)
+                self.sources.targets.pop(pid)
             if None in errors:
                 self.use_system_audio.set(False)
             self._sync_system_audio()
@@ -867,47 +899,55 @@ class MixerWindow:
             except sd.PortAudioError:
                 active = False
             if not active:
-                self._monitor_error('监听设备已断开或不可用。')
+                self.mixer.stop_monitor()
+                self.monitor_warning = '等待监听设备重连'
+                self.monitor_retry = monotonic() + 2
+        elif self.monitor_retry and self.mixer.stream is not None and monotonic() >= self.monitor_retry:
+            self._sync_monitor()
 
     def _set_loop(self):
+        loop = self.loop.get()
         for clip in self.mixer.clips.values():
-            clip.loop = self.loop.get()
+            clip.loop = loop
+        for path, clip in self.mixer.preview_clips.items():
+            if path in self.playback.hotkey_previews:
+                clip.loop = loop
 
     def _set_parallel(self):
         if not self.parallel_playback.get():
-            self.mixer.clips, self.pending = self._single_playback(self.mixer.clips, self.pending)
-            self.mixer.preview_clips, self.preview_pending = self._single_playback(
-                self.mixer.preview_clips, self.preview_pending)
+            self.playback.keep_latest()
             self._update_play_buttons()
         self._save_settings()
 
-    @staticmethod
-    def _single_playback(clips, pending):
-        if pending:
-            path = next(reversed(pending))
-            return {}, {path: pending[path]}
-        if clips:
-            path = next(reversed(clips))
-            return {path: clips[path]}, {}
-        return {}, {}
+    def _schedule_save(self, *_args):
+        if self.closed:
+            return
+        if self.save_id is not None:
+            self.root.after_cancel(self.save_id)
+        self.save_id = self.root.after(400, self._save_settings)
 
     def _save_settings(self):
-        if self.settings_error:
+        if self.save_id is not None:
+            self.root.after_cancel(self.save_id)
+            self.save_id = None
+        if self.settings.read_error:
             return False
         data = {
-            'microphone': self.mic_box.get(), 'output': self.output_box.get(),
+            **self.preferred,
             'input_rate': INPUT_RATES[self.rate_box.get()],
             'input_channels': INPUT_CHANNELS[self.channels_box.get()],
             'input_dtype': INPUT_FORMATS[self.depth_box.get()],
             'input_spec_collapsed': self.input_spec_collapsed,
             'mic_volume': self.mic_volume.get(), 'clip_volume': self.clip_volume.get(),
+            'normalize_presets': self.normalize_presets.get(),
             'system_volume': self.system_volume.get(),
-            'system_audio_sources': self.saved_system_sources,
-            'monitor': self.use_monitor.get(),
+            'system_audio_sources': self.sources.settings,
+            'monitor': self.use_monitor.get(), 'monitor_device': self.monitor_name,
             'filenames_only': self.filenames_only.get(),
             'theme': self.theme_mode,
             'parallel_playback': self.parallel_playback.get(),
             'auto_check_updates': self.auto_check_updates.get(),
+            'tray_active': self.tray_active,
             'update_channel': self.update_channel,
             'mute': self.mute.get(), 'loop': self.loop.get(), 'presets': [str(path) for path in self.manual_presets],
             'preset_hotkeys': {
@@ -918,15 +958,7 @@ class MixerWindow:
         }
         data.update({key: variable.get() for _label, key, variable in self.monitor_checks})
         try:
-            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.settings_path.with_suffix(f'.{os.getpid()}.tmp')
-            temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-            if self.invalid_settings is not None:
-                with NamedTemporaryFile(dir=self.settings_path.parent, prefix=f'{self.settings_path.stem}.invalid-',
-                                        suffix=self.settings_path.suffix, delete=False) as backup:
-                    backup.write(self.invalid_settings)
-                self.invalid_settings = None
-            temporary.replace(self.settings_path)
+            self.settings.save(data)
         except OSError as error:
             messagebox.showwarning('设置保存失败', str(error), parent=self.root)
             return False
@@ -937,7 +969,9 @@ class MixerWindow:
 
     def _read_audio_directory(self):
         try:
-            files = [path for path in self.audio_directory.iterdir() if self._is_folder_audio(path) and path.is_file()]
+            with os.scandir(self.audio_directory) as entries:
+                files = [self.audio_directory / entry.name for entry in entries
+                         if entry.name.lower().endswith(AUDIO_SUFFIXES) and entry.is_file()]
         except FileNotFoundError:
             return []
         except OSError:
@@ -961,19 +995,14 @@ class MixerWindow:
 
     def _refresh_presets(self, selected=None):
         previous = self._selected_preset()
-        previous_index = self.presets.index(previous) if previous is not None else 0
+        previous_index = self.preset_indices.get(previous, 0)
         selected = selected or previous
-        previous_paths = set(self.presets)
+        previous_paths = self.preset_indices.keys()
         self.presets = self.folder_presets + self.manual_presets
         self.preset_indices = {path: index for index, path in enumerate(self.presets)}
-        removed = previous_paths.difference(self.presets)
+        removed = previous_paths - self.preset_indices.keys()
         if removed:
-            for path in removed:
-                self.pending.pop(path, None)
-                self.preview_pending.pop(path, None)
-            self.mixer.clips = {path: clip for path, clip in self.mixer.clips.items() if path not in removed}
-            self.mixer.preview_clips = {path: clip for path, clip in self.mixer.preview_clips.items()
-                                        if path not in removed}
+            self.playback.stop(removed)
             if self.audio_library is not None:
                 self.audio_library.presets_removed(removed)
         index = None
@@ -1004,6 +1033,7 @@ class MixerWindow:
             except OSError:
                 continue
             self.active_preset_hotkeys[hotkey] = path
+        self._schedule_hotkeys()
         if self.hotkey_window is not None:
             self.hotkey_window.refresh(self.presets, self.preset_hotkeys, self.active_preset_hotkeys)
 
@@ -1103,6 +1133,9 @@ class MixerWindow:
         if action is None:
             return
         if action == 'recycle':
+            cursors = (self.mixer.clips.get(path), self.mixer.preview_clips.get(path))
+            self._stop_preset(path)
+            self.mixer.stream_pump.release(cursors)
             try:
                 recycle_file(path)
             except OSError as error:
@@ -1112,12 +1145,14 @@ class MixerWindow:
             self.manual_presets.remove(path)
         else:
             self.folder_presets = self._read_audio_directory()
-        self._stop_preset(path)
         self.preset_hotkeys.pop(path, None)
         self._refresh_presets()
         self._save_settings()
 
     def _set_running(self, running):
+        self.root.iconbitmap(str(RUNNING_ICON if running else APP_ICON))
+        if self.tray:
+            self.tray.set_running(running)
         self.connection_status.configure(text='●  正在混音' if running else '○  混音已停止',
                                          style='Live.TLabel' if running else 'Page.TLabel')
         self.toggle_button.configure(text='关闭混音' if running else '开启混音',
@@ -1140,12 +1175,7 @@ class MixerWindow:
             messagebox.showinfo('请选择实体麦克风', '虚拟声卡的录音端请在接收软件中选择，以避免回授。', parent=self.root)
             return
         try:
-            self.mixer.start(
-                microphone, output,
-                sample_rate=INPUT_RATES[self.rate_box.get()],
-                input_channels=INPUT_CHANNELS[self.channels_box.get()],
-                input_dtype=INPUT_FORMATS[self.depth_box.get()],
-            )
+            self._start_stream(microphone, output, INPUT_RATES[self.rate_box.get()])
         except sd.PortAudioError as error:
             messagebox.showerror('无法开启混音',
                                  f'请检查音频设备和麦克风权限，或恢复自动采样率、自动声道后重试。\n\n{error}',
@@ -1153,6 +1183,11 @@ class MixerWindow:
             return
         self._set_running(True)
         self._apply_audio_options()
+
+    def _start_stream(self, microphone, output, rate):
+        self.mixer.start(microphone, output, sample_rate=rate,
+                         input_channels=INPUT_CHANNELS[self.channels_box.get()],
+                         input_dtype=INPUT_FORMATS[self.depth_box.get()])
 
     def _stop_mixer(self):
         self._stop_playback()
@@ -1175,18 +1210,13 @@ class MixerWindow:
         path = path or self._selected_preset()
         if self.mixer.stream is None or path is None:
             return
-        if not self.parallel_playback.get():
-            self.mixer.clips = {}
-            self.pending.clear()
         self.playback_status.set(f'正在读取 · {path.name}')
-        sample_rate = int(self.mixer.stream.samplerate)
-        self.pending.pop(path, None)
-        self.pending[path] = read_clip_async(path, sample_rate)
+        self.playback.request(path, int(self.mixer.stream.samplerate), parallel=self.parallel_playback.get())
+        self._schedule_playback()
         self._update_play_buttons()
 
     def _stop_playback(self):
-        self.pending.clear()
-        self.mixer.clips = {}
+        self.playback.stop_mix()
         self.playback_status.set('已停止播放' if self.presets else '支持 WAV、MP3、FLAC、OGG 和 AIFF')
         self._update_play_buttons()
 
@@ -1197,44 +1227,35 @@ class MixerWindow:
 
     def _toggle_playback(self):
         path = self._selected_preset()
-        if self._is_playing(path, self.pending, self.mixer.clips):
+        if self._is_playing(path, self.playback.pending, self.mixer.clips):
             self._stop_preset(path, preview=False)
         else:
             self._play_selected(path)
 
     def _toggle_preview(self):
         path = self._selected_preset()
-        if self._is_playing(path, self.preview_pending, self.mixer.preview_clips):
+        if self._is_playing(path, self.playback.preview_pending, self.mixer.preview_clips):
             self._stop_preset(path, mixed=False)
         else:
             self._preview_selected(path)
 
     def _stop_preset(self, path, *, mixed=True, preview=True):
-        if mixed and (path in self.pending or path in self.mixer.clips):
-            self.pending.pop(path, None)
-            self.mixer.clips = {item: clip for item, clip in self.mixer.clips.items() if item != path}
-            if not self.pending and not self.mixer.clips:
-                self.playback_status.set('已停止播放')
-        if preview and (path in self.preview_pending or path in self.mixer.preview_clips):
-            self.preview_pending.pop(path, None)
-            self.mixer.preview_clips = {item: clip for item, clip in self.mixer.preview_clips.items() if item != path}
-            if not self.mixer.preview_clips:
-                self.mixer.stop_preview()
+        was_mixed = mixed and (path in self.playback.pending or path in self.mixer.clips)
+        self.playback.stop({path}, mixed=mixed, preview=preview)
+        if was_mixed and not self.playback.pending and not self.mixer.clips:
+            self.playback_status.set('已停止播放')
         self._update_play_buttons()
 
-    def _preview_selected(self, path=None, *, source=None):
+    def _preview_selected(self, path=None, *, source=None, hotkey=False):
         path = path or self._selected_preset()
         if path is None:
             return
         if self.preview_device is None:
-            messagebox.showinfo('找不到试听设备', '请在 Windows 中连接耳机或扬声器，再重新打开工具。', parent=self.root)
+            messagebox.showinfo('找不到试听设备', '请连接耳机或扬声器，设备列表将自动刷新。', parent=self.root)
             return
-        if not self.parallel_playback.get():
-            self.mixer.stop_preview()
-            self.preview_pending.clear()
-        self.preview_pending.pop(path, None)
-        self.preview_pending[path] = read_clip_async(source if source is not None else path,
-                                                     self.preview_device.sample_rate)
+        self.playback.request(path, self.preview_device.sample_rate, parallel=self.parallel_playback.get(),
+                              preview=True, source=source, hotkey=hotkey)
+        self._schedule_playback()
         self._update_play_buttons()
 
     def _refresh_preset_progress(self):
@@ -1252,49 +1273,34 @@ class MixerWindow:
         path = self._selected_preset()
         self.remove_button.configure(state='normal' if path is not None else 'disabled')
         can_play = path is not None and self.mixer.stream is not None
-        playing = self._is_playing(path, self.pending, self.mixer.clips)
+        playing = self._is_playing(path, self.playback.pending, self.mixer.clips)
         self.play_button.configure(text='停止播放' if playing else '播放选中',
                                    state='normal' if can_play else 'disabled')
-        previewing = self._is_playing(path, self.preview_pending, self.mixer.preview_clips)
+        previewing = self._is_playing(path, self.playback.preview_pending, self.mixer.preview_clips)
         self.preview_button.configure(text='停止试听' if previewing else '试听',
                                       state='normal' if previewing or path is not None else 'disabled')
 
-    @staticmethod
-    def _decoded_presets(pending):
-        for path, queue in tuple(pending.items()):
-            try:
-                samples = queue.get_nowait()
-            except Empty:
-                continue
-            del pending[path]
-            yield path, samples
+    def _schedule_playback(self, *, retry=False):
+        if self.playback_id is None and not self.closed and (self.playback.pending or self.playback.preview_pending):
+            # Check once after the triggering event, then only while a decode is pending.
+            if retry:
+                self.playback_id = self.root.after(6, self._process_playback)
+            else:
+                self.playback_id = self.root.after_idle(self._process_playback)
 
-    def _poll_preview(self):
-        for path, samples in self._decoded_presets(self.preview_pending):
+    def _process_playback(self):
+        for path, samples in self.playback.ready(self.playback.preview_pending):
             error = samples if isinstance(samples, Exception) else None
             if error is None:
                 try:
-                    self.mixer.play_preview(path, samples, self.preview_device)
+                    loop = path in self.playback.hotkey_previews and self.loop.get()
+                    self.mixer.play_preview(path, samples, self.preview_device, loop=loop)
                 except sd.PortAudioError as stream_error:
                     error = stream_error
             self._update_play_buttons()
             if error is not None:
                 messagebox.showerror('无法试听', f'{path.name}\n\n{error}', parent=self.root)
-        if self.mixer.preview_stream is not None:
-            previews = self.mixer.preview_clips
-            if any(clip.finished for clip in previews.values()):
-                self.mixer.preview_clips = {path: clip for path, clip in previews.items() if not clip.finished}
-                self._update_play_buttons()
-            try:
-                active = self.mixer.preview_stream.active
-            except sd.PortAudioError:
-                active = False
-            if not active or not self.mixer.preview_clips:
-                self.mixer.stop_preview()
-                self._update_play_buttons()
-
-    def _poll_playback(self):
-        for path, loaded in self._decoded_presets(self.pending):
+        for path, loaded in self.playback.ready(self.playback.pending):
             if isinstance(loaded, Exception):
                 self.playback_status.set(f'无法读取 · {path.name}')
                 self._update_play_buttons()
@@ -1303,27 +1309,58 @@ class MixerWindow:
             self.mixer.play(path, loaded, self.loop.get())
             self._update_play_buttons()
 
+        self.playback_id = None
+        self._schedule_playback(retry=True)
+
+    def _poll_preview(self):
+        if self.mixer.preview_stream is not None:
+            previews = self.mixer.preview_clips
+            for path, clip in previews.items():
+                if getattr(clip, 'error', None):
+                    self.playback_status.set(f'试听中断 · {path.name} · {clip.error}')
+            if any(clip.finished for clip in previews.values()):
+                self.mixer.preview_clips = {path: clip for path, clip in previews.items() if not clip.finished}
+                self._update_play_buttons()
+            try:
+                active = self.mixer.preview_stream.active
+            except sd.PortAudioError:
+                active = False
+            if not active or not (self.mixer.preview_clips or self.playback.preview_pending):
+                self.mixer.stop_preview()
+                self._update_play_buttons()
+
+    def _poll_playback(self):
         clips = self.mixer.clips
         finished = [path for path, clip in clips.items() if clip.finished]
+        failure = next((f'{path.name} · {clips[path].error}' for path in finished
+                        if getattr(clips[path], 'error', None)), None)
         if finished:
             self.mixer.clips = clips = {path: clip for path, clip in clips.items() if path not in finished}
             self._update_play_buttons()
-        if len(clips) > 1:
+        if failure:
+            self.playback_status.set(f'播放中断 · {failure}')
+        elif len(clips) > 1:
             self.playback_status.set(f'正在并行播放 {len(clips)} 段音频')
         elif clips:
             path, clip = next(iter(clips.items()))
             label = '循环播放' if clip.loop else '正在播放'
             self.playback_status.set(f'{label} · {path.name}  {clip.position / len(clip.samples):.0%}')
-        elif finished and not self.pending:
+        elif finished and not self.playback.pending:
             self.playback_status.set(f'播放完毕 · {finished[-1].name}')
 
     def _tick(self):
+        self._poll_tray()
+        if self.closed:
+            return
         now = monotonic()
         if self.theme_mode == 'system' and now >= self.next_theme_check:
             self.next_theme_check = now + 1
             self._update_theme()
-        if now >= self.next_audio_scan:
-            self.next_audio_scan = now + 1
+        # Do not move rows under the pointer while the dropdown is open.
+        if (not self.mic_box.instate(['pressed']) and not self.output_box.instate(['pressed'])
+                and self.device_watch.poll(now, self.mixer.stream is not None)):
+            self._refresh_devices()
+        if self.audio_watcher.changed(now):
             files = self._read_audio_directory()
             if files != self.folder_presets:
                 self.folder_presets = files
@@ -1337,7 +1374,6 @@ class MixerWindow:
                 self._stop_mixer()
                 self.playback_status.set('音频流已中断。检查设备后可重新开启混音。')
         self._poll_audio_options()
-        self._poll_preset_hotkeys()
         self._poll_update_check()
         self._poll_preview()
         if self.audio_library is not None:
@@ -1346,7 +1382,7 @@ class MixerWindow:
         self._refresh_preset_progress()
         for meter, level in zip((self.mic_meter, self.out_meter), self.mixer.levels):
             meter.configure(value=max(0, 60 + 20 * math.log10(max(level, 0.001))))
-        warning = ''
+        warning = self.monitor_warning if self.mixer.stream is not None else ''
         if self.mixer.stream is not None:
             if self.mixer.clipping_until > now:
                 warning = '输出削波 · 请调低音量'
@@ -1355,17 +1391,40 @@ class MixerWindow:
         self.audio_warning.configure(text=warning)
         self.tick_id = self.root.after(60, self._tick)
 
+    def _schedule_hotkeys(self):
+        # Never re-enter Tcl from a Win32 subclass callback. Drain the queue
+        # on the Tk event loop, and only while shortcuts are registered.
+        if not self.closed and self.active_preset_hotkeys and self.hotkey_id is None:
+            self.hotkey_id = self.root.after(6, self._poll_preset_hotkeys)
+
     def _poll_preset_hotkeys(self):
+        self.hotkey_id = None
         if self.global_hotkeys is None:
             return
+        self._schedule_hotkeys()
         pressed = self.global_hotkeys.take_pressed()
         if pressed and self.hotkey_window is not None and self.hotkey_window.recording:
             self.hotkey_window.record_hotkey(pressed[0])
             return
+        if not pressed:
+            return
+        loop = self.loop.get()
+        # In loop mode a pair of fast presses means start then stop, even in one poll.
+        if not loop and not self.parallel_playback.get():
+            pressed = pressed[-1:]
         for hotkey in pressed:
             path = self.active_preset_hotkeys.get(hotkey)
-            if path is not None:
-                self._activate_preset(path)
+            if path is None:
+                continue
+            if loop and self._is_playing(path, self.playback.pending, self.mixer.clips):
+                self._stop_preset(path, preview=False)
+            elif (loop and path in self.playback.hotkey_previews
+                  and self._is_playing(path, self.playback.preview_pending, self.mixer.preview_clips)):
+                self._stop_preset(path, mixed=False)
+            elif self.mixer.stream is None:
+                self._preview_selected(path, hotkey=True)
+            else:
+                self._play_selected(path)
 
     def _change_update_preferences(self, _event=None):
         about = self.about_window
@@ -1423,16 +1482,31 @@ class MixerWindow:
                                parent=parent):
             webbrowser.open(update.release_url)
 
+    def _request_exit(self):
+        if self.audio_library is not None and self.audio_library.downloading:
+            if not messagebox.askyesno('音效正在下载', '退出 Z-Mixer 会中断剩余下载。确定退出吗？',
+                                       default='no', parent=self.root):
+                return
+        self.close()
+
     def close(self):
+        self.closed = True
+        self.device_watch.close()
+        self.tray.close()
+        self.audio_watcher.close()
         self.root.after_cancel(self.tick_id)
+        if self.playback_id is not None:
+            self.root.after_cancel(self.playback_id)
+        if self.hotkey_id is not None:
+            self.root.after_cancel(self.hotkey_id)
         if self.global_hotkeys is not None:
             self.global_hotkeys.close()
         self._hide_audio_source_hint()
-        self.preview_pending.clear()
-        self.mixer.stop_preview()
+        self.playback.close()
+        self.mixer.stream_pump.close()
         self._stop_mixer()
-        for target in self.audio_targets.values():
-            target.close()
+        self.mixer.reap_captures(timeout=0.5)
+        self.sources.close()
         self._save_settings()
         self.root.destroy()
 

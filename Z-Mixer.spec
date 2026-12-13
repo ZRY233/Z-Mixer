@@ -12,6 +12,7 @@ if architecture is None:
 version = '-'.join(app_info['APP_VERSION'].split())
 executable_name = f"{app_info['APP_NAME']}-Windows-{architecture}-{version}"
 icon = root / 'assets' / 'Z-Mixer.ico'
+running_icon = icon.with_name('Z-Mixer-running.ico')
 about_icon = icon.with_name('Z-Mixer-about.png')
 audio_formats = {'.wav', '.mp3', '.flac', '.ogg', '.aif', '.aiff'}
 audio_files = [
@@ -20,7 +21,8 @@ audio_files = [
     if path.is_file() and path.suffix.lower() in audio_formats
 ]
 
-analysis = Analysis([str(root / 'app.py')], datas=[*audio_files, (str(icon), 'assets'), (str(about_icon), 'assets')])
+icons = [(str(path), 'assets') for path in (icon, running_icon, about_icon)]
+analysis = Analysis([str(root / 'app.py')], datas=[*audio_files, *icons])
 archive = PYZ(analysis.pure)
 exe = EXE(
     archive, analysis.scripts, analysis.binaries, analysis.datas,

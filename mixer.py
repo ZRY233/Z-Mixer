@@ -1,13 +1,13 @@
 from dataclasses import dataclass
-from pathlib import Path
 from threading import Lock
 from time import monotonic
 
 import numpy as np
 import sounddevice as sd
-import soundfile as sf
-import soxr
 
+from playback import Playback
+from preset_level import Preset
+from stream_audio import StreamPump, StreamSource
 from system_audio import SystemAudioCapture
 
 
@@ -45,44 +45,6 @@ def preview_output_device(outputs: list[Device], default_index: int) -> Device |
                 next(iter(local), None))
 
 
-def load_clip(path: Path, sample_rate: int) -> np.ndarray:
-    audio, original_rate = sf.read(path, dtype='float32', always_2d=True)
-    if audio.shape[1] > 2:
-        audio = audio.mean(axis=1, keepdims=True)
-    np.nan_to_num(audio, copy=False, posinf=0, neginf=0)
-    if original_rate != sample_rate and len(audio):
-        audio = soxr.resample(audio, original_rate, sample_rate, quality='HQ')
-    if not len(audio):
-        raise ValueError('音频文件没有可播放的采样。')
-    return np.ascontiguousarray(audio)
-
-
-@dataclass
-class Playback:
-    samples: np.ndarray
-    loop: bool
-    position: int = 0
-
-    @property
-    def finished(self):
-        return self.position >= len(self.samples)
-
-    def take(self, frames):
-        length = len(self.samples)
-        position = self.position
-        end = position + frames
-        loop = self.loop
-        if loop and end > length:
-            chunk = self.samples[(np.arange(frames) + position) % length]
-            self.position = end % length
-        else:
-            chunk = self.samples[position:end]
-            self.position = position + len(chunk)
-            if loop:
-                self.position %= length
-        return chunk
-
-
 class AudioBuffer:
     """A short bounded buffer between independently clocked audio streams."""
 
@@ -93,32 +55,40 @@ class AudioBuffer:
         self.size = 0
         self.primed = False
         self.lock = Lock()
+        self._mono = np.empty((len(self.samples), 1), dtype=np.float32) if channels == 1 else None
 
     def write(self, source):
         capacity = len(self.samples)
         source = source[-capacity:]
-        if source.shape[1] > self.samples.shape[1]:
-            source = source.mean(axis=1, keepdims=True, dtype=np.float32)
         with self.lock:
+            if source.shape[1] > self.samples.shape[1]:
+                mono = self._mono[:len(source)]
+                np.add(source[:, 0], source[:, 1], dtype=np.float32, out=mono[:, 0])
+                mono *= 0.5
+                source = mono
             dropped = max(0, self.size + len(source) - capacity)
             self.position = (self.position + dropped) % capacity
             self.size -= dropped
             start = (self.position + self.size) % capacity
             first = min(len(source), capacity - start)
             self.samples[start:start + first] = source[:first]
-            self.samples[:len(source) - first] = source[first:]
+            if first < len(source):
+                self.samples[:len(source) - first] = source[first:]
             self.size += len(source)
 
     def read_into(self, output):
-        output.fill(0)
         capacity = len(self.samples)
         with self.lock:
             if not self.primed and self.size < min(self.prefill, len(output) * 3):
+                output.fill(0)
                 return
             count = min(len(output), self.size)
             first = min(count, capacity - self.position)
             output[:first] = self.samples[self.position:self.position + first]
-            output[first:count] = self.samples[:count - first]
+            if first < count:
+                output[first:count] = self.samples[:count - first]
+            if count < len(output):
+                output[count:].fill(0)
             self.position = (self.position + count) % capacity
             self.size -= count
             self.primed = count == len(output)
@@ -134,24 +104,44 @@ class SystemInput:
     buffer: AudioBuffer
 
 
+class MixBuffers:
+    """Private to one output callback. WASAPI can change the block size at runtime."""
+
+    def __init__(self, channels=2, frames=2048):
+        self._allocate(channels, frames)
+
+    def _allocate(self, channels, frames):
+        self.work = np.empty((frames, channels), dtype=np.float32)
+        self.monitor = np.empty_like(self.work)
+        self.loop = np.empty((frames, 2), dtype=np.float32)
+
+    def reserve(self, frames, channels):
+        if frames > len(self.work) or channels != self.work.shape[1]:
+            self._allocate(channels, max(len(self.work), 1 << (frames - 1).bit_length()))
+
+
 class Mixer:
     def __init__(self):
         self.stream = None
         self.preview_stream = None
         self.monitor_stream = None
         self.system_inputs: dict[int | None, SystemInput] = {}
+        self._retiring = []
         self.monitor_sources = (True, True, False)  # Microphone, preset, system audio.
         # The UI replaces these maps; audio callbacks read a stable snapshot.
         self.clips = {}
         self.preview_clips = {}
         self.mic_gain = 1.0
         self.clip_gain = 0.65
+        self.normalize_presets = False
         self.system_gain = 0.75
         self.levels = (0.0, 0.0)
         self.clipping_until = 0.0
         self.glitch_until = 0.0
         self._mix_stereo = False
         self._monitor_buffer = None
+        self._buffers = MixBuffers()
+        self.stream_pump = StreamPump()
 
     def start(self, microphone: Device, output: Device, *, sample_rate=None, input_channels=None, input_dtype='float32'):
         settings = sd.WasapiSettings(auto_convert=True)
@@ -159,6 +149,7 @@ class Mixer:
             (output.sample_rate, microphone.sample_rate, 48000, 44100)
         )
         self._mix_stereo = input_channels == 2 and output.channels == 2
+        self._buffers.reserve(2048, output.channels)
         self.levels = (0.0, 0.0)
         self.clipping_until = self.glitch_until = 0.0
         for rate in sample_rates:
@@ -199,18 +190,34 @@ class Mixer:
         if previous.keys() == set(process_ids):
             return
         inputs = {}
-        for pid in process_ids:
-            source = previous.get(pid)
-            if source is None:
-                rate = int(self.stream.samplerate)
-                buffer = AudioBuffer(rate, self.stream.channels[1])
-                capture = SystemAudioCapture(rate, buffer.write, pid)
-                capture.start()
-                source = SystemInput(capture, buffer)
-            inputs[pid] = source
+        try:
+            for pid in dict.fromkeys(process_ids):
+                source = previous.get(pid)
+                if source is None:
+                    rate = int(self.stream.samplerate)
+                    buffer = AudioBuffer(rate, self.stream.channels[1])
+                    capture = SystemAudioCapture(rate, buffer.write, pid)
+                    capture.start()
+                    source = SystemInput(capture, buffer)
+                inputs[pid] = source
+        except Exception:
+            self._retire(inputs, previous)
+            raise
         self.system_inputs = inputs
-        for pid in previous.keys() - inputs.keys():
-            previous[pid].capture.stop()
+        self._retire(previous, inputs)
+
+    def _retire(self, previous, current):
+        for pid in previous.keys() - current.keys():
+            capture = previous[pid].capture
+            capture.stop()
+            self._retiring.append(capture)
+
+    def reap_captures(self, timeout=0):
+        if self._retiring:
+            # No waiting during UI refresh. Only application exit gets a shared time budget.
+            deadline = monotonic() + timeout
+            self._retiring = [capture for capture in self._retiring
+                              if not capture.wait_stopped(max(0, deadline - monotonic()))]
 
     def start_monitor(self, output: Device):
         rate = int(self.stream.samplerate)
@@ -237,28 +244,42 @@ class Mixer:
         if stream is not None:
             stream.close()
 
-    def play(self, path, samples: np.ndarray, loop: bool):
-        if self.stream.channels[1] == 1 and samples.shape[1] == 2:
-            samples = samples.mean(axis=1, keepdims=True)
+    def _cursor(self, samples, loop):
+        preset = samples if isinstance(samples, Preset) else None
+        if preset is not None:
+            samples = preset.samples
+        if isinstance(samples, StreamSource):
+            cursor = self.stream_pump.play(samples, loop)
+        else:
+            cursor = Playback(samples, loop)
+        if preset is not None:
+            cursor.preset_gain = preset.gain
+        return cursor
+
+    def play(self, path, samples: np.ndarray | StreamSource | Preset, loop: bool):
         clips = self.clips.copy()
         clips.pop(path, None)
-        clips[path] = Playback(samples, loop)
+        clips[path] = self._cursor(samples, loop)
         self.clips = clips
 
-    def play_preview(self, path, samples: np.ndarray, output: Device):
-        if output.channels == 1 and samples.shape[1] == 2:
-            samples = samples.mean(axis=1, keepdims=True)
-        previous = self.preview_clips
-        clips = previous.copy()
+    def play_preview(self, path, samples: np.ndarray | StreamSource | Preset, output: Device, *, loop=False):
+        clips = self.preview_clips.copy()
         clips.pop(path, None)
-        clips[path] = Playback(samples, False)
+        clips[path] = self._cursor(samples, loop)
+        self.resume_preview(clips, output)
+
+    def resume_preview(self, clips, output: Device):
+        previous = self.preview_clips
         self.preview_clips = clips
         if self.preview_stream is not None:
             return
 
+        buffers = MixBuffers(output.channels)
+
         def render(outdata, frames, _time, _status):
+            buffers.reserve(frames, outdata.shape[1])
             outdata.fill(0)
-            self._mix_presets(self.preview_clips, outdata, frames)
+            self._mix_presets(self.preview_clips, outdata, frames, buffers)
             np.clip(outdata, -1.0, 1.0, out=outdata)
 
         stream = None
@@ -280,35 +301,55 @@ class Mixer:
         if stream is not None:
             stream.close()
 
-    def _mix_presets(self, clips, outdata, frames, monitor_audio=None):
-        gain = self.clip_gain
+    def _mix_presets(self, clips, outdata, frames, buffers, monitor_audio=None):
+        volume = self.clip_gain
+        normalize = self.normalize_presets
         for clip in clips.values():
             if clip.finished:
                 continue
-            preset = clip.take(frames) * gain
+            samples = clip.take(frames, buffers.loop)
+            if not len(samples):
+                continue
+            gain = volume * clip.preset_gain if normalize else volume
+            preset = buffers.work[:len(samples)]
+            if samples.shape[1] > preset.shape[1]:
+                np.add(samples[:, 0], samples[:, 1], out=preset[:, 0])
+                preset *= 0.5 * gain
+            else:
+                np.multiply(samples, gain, out=preset)
             outdata[:len(preset)] += preset
             if monitor_audio is not None:
                 monitor_audio[:len(preset)] += preset
 
     def _mix(self, indata, outdata, frames, _time, status):
+        if not frames:
+            return
+        buffers = self._buffers
+        buffers.reserve(frames, outdata.shape[1])
         monitor = self._monitor_buffer
-        monitor_audio = np.zeros_like(outdata) if monitor is not None else None
+        monitor_audio = buffers.monitor[:frames] if monitor is not None else None
         monitor_mic, monitor_clip, monitor_system = self.monitor_sources
 
-        mic = indata
-        if indata.shape[1] > 1 and not self._mix_stereo:
-            mic = indata.mean(axis=1, dtype=np.float32, keepdims=True)
         gain = self.mic_gain / 32768 if indata.dtype == np.int16 else self.mic_gain
-        np.multiply(mic, gain, out=outdata, dtype=np.float32)
+        if indata.shape[1] == 2 and not self._mix_stereo:
+            np.add(indata[:, 0], indata[:, 1], dtype=np.float32, out=outdata[:, 0])
+            outdata[:, 0] *= 0.5 * gain
+            if outdata.shape[1] == 2:
+                outdata[:, 1] = outdata[:, 0]
+        else:
+            np.multiply(indata, gain, out=outdata, dtype=np.float32)
         mic_peak = peak(outdata)
-        if monitor_audio is not None and monitor_mic:
-            monitor_audio[:] = outdata
+        if monitor_audio is not None:
+            if monitor_mic:
+                monitor_audio[:] = outdata
+            else:
+                monitor_audio.fill(0)
 
-        self._mix_presets(self.clips, outdata, frames, monitor_audio if monitor_clip else None)
+        self._mix_presets(self.clips, outdata, frames, buffers, monitor_audio if monitor_clip else None)
 
         system = self.system_inputs
         if system:
-            desktop = np.empty_like(outdata)
+            desktop = buffers.work[:frames]
             system_gain = self.system_gain
             for source in system.values():
                 source.buffer.read_into(desktop)

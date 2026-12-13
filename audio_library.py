@@ -37,6 +37,8 @@ class AudioLibraryWindow(tk.Toplevel):
         self.preview = None
         self.cached = None
         self.job = None
+        self.downloading = False
+        self.hidden = False
         self.anchor = None
 
         panel = ttk.Frame(self, padding=16)
@@ -105,7 +107,7 @@ class AudioLibraryWindow(tk.Toplevel):
         self.deiconify()
         self.refresh()
 
-    def _run(self, message, work, done, failed=None):
+    def _run(self, message, work, done):
         results = SimpleQueue()
 
         def worker():
@@ -114,14 +116,16 @@ class AudioLibraryWindow(tk.Toplevel):
             except Exception as error:
                 results.put(error)
 
-        self.job = results, done, failed
+        self.job = results, done
         self.status.configure(text=message)
         self._controls()
         Thread(target=worker, daemon=True).start()
 
     def poll(self):
-        if self.job:
-            results, done, failed = self.job
+        if self.downloading:
+            self._poll_download()
+        elif self.job:
+            results, done = self.job
             try:
                 result = results.get_nowait()
             except Empty:
@@ -129,10 +133,7 @@ class AudioLibraryWindow(tk.Toplevel):
             else:
                 self.job = None
                 if isinstance(result, Exception):
-                    if failed:
-                        failed(_error_message(result))
-                    else:
-                        self.status.configure(text=_error_message(result))
+                    self.status.configure(text=_error_message(result))
                 else:
                     done(result)
                 self._controls()
@@ -140,7 +141,7 @@ class AudioLibraryWindow(tk.Toplevel):
             clip = self.app.mixer.preview_clips.get(self.preview)
             if clip is not None:
                 self._progress(self.preview, clip.position / len(clip.samples))
-            elif self.preview not in self.app.preview_pending:
+            elif self.preview not in self.app.playback.preview_pending:
                 self.preview = None
                 self._controls()
 
@@ -312,7 +313,7 @@ class AudioLibraryWindow(tk.Toplevel):
         if sound is None or self.job:
             return
         if self.app.preview_device is None:
-            self.status.configure(text='未找到试听设备，请连接耳机或扬声器后重新打开 Z-Mixer。')
+            self.status.configure(text='未找到试听设备，请连接耳机或扬声器，设备列表将自动刷新。')
             return
         local = self.installed.get(sound.sha256)
 
@@ -335,47 +336,66 @@ class AudioLibraryWindow(tk.Toplevel):
             return
         directory = self.app.audio_directory
         cached = self.cached
-        added = []
-        failures = []
+        # A single worker owns the batch. Its progress never depends on a Tk callback.
+        events = SimpleQueue()
+        self.job = events
+        self.downloading = True
+        self.status.configure(text=f'正在添加 0/{len(sounds)}')
+        self._controls()
 
-        def save_next():
-            index = len(added) + len(failures)
-            if index == len(sounds):
-                if added:
-                    self.app.folder_presets = self.app._read_audio_directory()
-                    self.app._refresh_presets(added[0])
-                if failures:
-                    summary = f'已添加 {len(added)} 段，失败 {len(failures)} 段 · ' if len(sounds) > 1 else ''
-                    self.status.configure(text=summary + failures[0])
-                elif len(added) == 1:
-                    self.status.configure(text=f'已添加 · {added[0].name}')
-                else:
-                    self.status.configure(text=f'已添加 {len(added)} 段音频')
+        def download():
+            failed = 0
+            first_error = ''
+            for index, sound in enumerate(sounds, 1):
+                try:
+                    data = cached[1] if cached and cached[0] == sound else sound_bytes(sound)
+                    path = add_sound(directory, sound, data)
+                except Exception as error:
+                    failed += 1
+                    message = _error_message(error)
+                    if not first_error:
+                        first_error = f'{sound.name} · {message}'
+                    path = None
+                events.put((index, len(sounds), sound, path, failed, first_error))
+
+        Thread(target=download, name='Z-Mixer downloads', daemon=True).start()
+
+    def _poll_download(self):
+        while True:
+            try:
+                index, total, sound, path, failed, first_error = self.job.get_nowait()
+            except Empty:
                 return
-
-            sound = sounds[index]
-
-            def save():
-                data = cached[1] if cached and cached[0] == sound else sound_bytes(sound)
-                return add_sound(directory, sound, data)
-
-            def saved(path):
+            if path is not None:
                 self.installed[sound.sha256] = path
-                added.append(path)
                 for row in self.table.get_children():
                     if self.sounds[row].sha256 == sound.sha256:
                         self.table.set(row, 'local', '已添加')
-                save_next()
-
-            def failed(message):
-                failures.append(f'{sound.name} · {message}')
-                save_next()
-
-            self._run(f'正在添加 {index + 1}/{len(sounds)} · {sound.name}', save, saved, failed)
-
-        save_next()
+            if index < total:
+                self.status.configure(text=f'正在添加 {index}/{total} · {sound.name}')
+                continue
+            self.downloading = False
+            self.job = None
+            count = total - failed
+            if count:
+                self.app.folder_presets = self.app._read_audio_directory()
+                self.app._refresh_presets()
+            message = f'已添加 {count} 段音频'
+            if failed:
+                message += f'，失败 {failed} 段 · {first_error}'
+            self.status.configure(text=message)
+            self._controls()
+            if self.hidden:
+                self.app.playback_status.set(message)
+                self.close()
+            return
 
     def close(self):
         self._stop_preview()
+        if self.downloading:
+            self.hidden = True
+            self.withdraw()
+            self.app.playback_status.set('音效正在后台添加，可重新打开「下点音频」查看进度')
+            return
         self.app.audio_library = None
         self.destroy()

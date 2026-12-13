@@ -89,7 +89,7 @@ def fetch_catalog(directory):
 
 
 def sound_bytes(sound, local=None):
-    # The mixer decodes entire clips into memory. Keep limits per clip, not per catalog.
+    # Downloads are verified in memory before playback or installation.
     if sound.size > MAX_AUDIO_SIZE or sound.duration > 600:
         raise ValueError('这段音频超过 32 MB 或 10 分钟，请打开网页浏览。')
     if local is not None:

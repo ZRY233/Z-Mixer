@@ -1,6 +1,6 @@
 """Read Windows playback-session meters while an audio source popup is displayed."""
 
-from ctypes import HRESULT, POINTER, c_float, c_int, c_void_p
+from ctypes import HRESULT, Structure, POINTER, c_float, c_int, c_void_p
 from ctypes.wintypes import DWORD, LPCWSTR, LPWSTR, UINT
 from os import getpid
 from queue import Empty, SimpleQueue
@@ -27,10 +27,35 @@ class IMMDeviceCollection(IUnknown):
     ]
 
 
+class PropertyKey(Structure):
+    _fields_ = [('fmtid', GUID), ('pid', DWORD)]
+
+
+class IMMNotificationClient(IUnknown):
+    _iid_ = GUID('{7991EEC9-7E89-4D85-8390-6C703CEC60C0}')
+    _methods_ = [
+        COMMETHOD([], HRESULT, 'OnDeviceStateChanged', (['in'], LPCWSTR, 'device'), (['in'], DWORD, 'state')),
+        COMMETHOD([], HRESULT, 'OnDeviceAdded', (['in'], LPCWSTR, 'device')),
+        COMMETHOD([], HRESULT, 'OnDeviceRemoved', (['in'], LPCWSTR, 'device')),
+        COMMETHOD([], HRESULT, 'OnDefaultDeviceChanged', (['in'], c_int, 'flow'), (['in'], c_int, 'role'),
+                  (['in'], LPCWSTR, 'device')),
+        COMMETHOD([], HRESULT, 'OnPropertyValueChanged', (['in'], LPCWSTR, 'device'),
+                  (['in'], PropertyKey, 'key')),
+    ]
+
+
 class IMMDeviceEnumerator(IUnknown):
     _iid_ = GUID('{A95664D2-9614-4F35-A746-DE8DB63617E6}')
     _methods_ = [COMMETHOD([], HRESULT, 'EnumAudioEndpoints', (['in'], c_int, 'flow'),
-                           (['in'], DWORD, 'state'), (['out'], POINTER(POINTER(IMMDeviceCollection)), 'devices'))]
+                           (['in'], DWORD, 'state'), (['out'], POINTER(POINTER(IMMDeviceCollection)), 'devices')),
+                 COMMETHOD([], HRESULT, 'GetDefaultAudioEndpoint', (['in'], c_int, 'flow'), (['in'], c_int, 'role'),
+                           (['out'], POINTER(POINTER(IMMDevice)), 'device')),
+                 COMMETHOD([], HRESULT, 'GetDevice', (['in'], LPCWSTR, 'id'),
+                           (['out'], POINTER(POINTER(IMMDevice)), 'device')),
+                 COMMETHOD([], HRESULT, 'RegisterEndpointNotificationCallback',
+                           (['in'], POINTER(IMMNotificationClient), 'client')),
+                 COMMETHOD([], HRESULT, 'UnregisterEndpointNotificationCallback',
+                           (['in'], POINTER(IMMNotificationClient), 'client'))]
 
 
 class IAudioSessionControl(IUnknown):
